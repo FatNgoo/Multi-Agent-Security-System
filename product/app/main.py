@@ -16,7 +16,7 @@ from app.db.database import SessionLocal, init_db, engine
 from app.db.models import Dataset, Event, event_source, Investigation, Finding, Alert, AuditEntry
 from app.schemas.investigation import CaseRename, InvestigationRequest, InvestigationResponse
 from app.schemas.domain import AlertUpdate, CaseRiskReview, ReviewUpdate
-from app.services.alerts import sync_alert
+from app.services.alerts import handling_options, sync_alert
 from app.services.investigations import create_job, run_claimed_job, JobWorker
 from app.services.finding_text import finding_for_display
 from app.services.reports import markdown_report
@@ -354,6 +354,15 @@ def alerts(response: Response, limit: int = Query(100, ge=1, le=500),
         return items
 
 
+@app.get("/api/v1/alerts/{identifier}/recommendations")
+def alert_recommendations(identifier: str):
+    with SessionLocal() as db:
+        result = db.scalar(select(Investigation.result).join(Alert).where(Alert.id == identifier))
+        if result is None:
+            raise HTTPException(404, "Alert not found")
+        return list(handling_options(result).values())
+
+
 @app.patch("/api/v1/alerts/{identifier}")
 def update_alert(identifier: str, request: AlertUpdate):
     with SessionLocal.begin() as db:
@@ -362,9 +371,25 @@ def update_alert(identifier: str, request: AlertUpdate):
         alert = db.scalar(select(Alert).where(Alert.id == identifier).with_for_update())
         if alert is None:
             raise HTTPException(404, "Alert not found")
-        alert.history = [*alert.history, {**request.model_dump(), "at": iso(utcnow()), "previous_status": alert.status}]
+        note = request.note.strip()
+        if request.status != "closed" and (request.action_ids or note):
+            raise HTTPException(422, "Chỉ ghi biện pháp đã áp dụng khi chọn Đã Xử Lý.")
+        actions = []
+        if request.action_ids:
+            result = db.scalar(select(Investigation.result).where(Investigation.id == alert.investigation_id))
+            options = handling_options(result)
+            if not set(request.action_ids) <= options.keys():
+                raise HTTPException(422, "Biện pháp đã chọn không thuộc đề xuất của hồ sơ này.")
+            actions = [options[key] for key in dict.fromkeys(request.action_ids)]
+        last = alert.history[-1] if alert.history else {}
+        if alert.status == request.status and last.get("note", "") == note and last.get("actions", []) == actions:
+            return {"alert_id": identifier, "status": alert.status}
+        if request.history_version is not None and request.history_version != len(alert.history):
+            raise HTTPException(409, "Cảnh báo vừa được cập nhật. Hãy tải lại để xem thay đổi trước khi lưu.")
+        alert.history = [*alert.history, {"status": request.status, "note": note, "actions": actions,
+                                         "actor": request.actor, "at": iso(utcnow()), "previous_status": alert.status}]
         alert.status = request.status
-        if request.status in {"acknowledged", "investigating", "closed"} and alert.acknowledged_at is None:
+        if request.status == "closed" and alert.acknowledged_at is None:
             alert.acknowledged_at = utcnow()
         return {"alert_id": identifier, "status": alert.status}
 

@@ -1,4 +1,6 @@
 from datetime import datetime
+from hashlib import sha256
+import json
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -7,8 +9,19 @@ from app.common import iso, utc, utcnow
 from app.config import settings
 from app.db.models import Alert
 from app.services.risk import SEVERITY_ORDER
+from app.services.recommendations import consolidated_playbook
 
 CONFIDENCE_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+
+def handling_options(result):
+    plan = result.get("response_plan") or consolidated_playbook(result.get("findings", []))
+    options = {}
+    for step in plan.get("steps", []):
+        option = {k: step.get(k, "") for k in ("title", "action", "condition")}
+        identifier = sha256(json.dumps(option, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        options[identifier] = {"id": identifier, **option}
+    return options
 
 
 def sync_alert(db, job, result):

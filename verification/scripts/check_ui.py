@@ -119,17 +119,17 @@ def main():
                  if a["investigation_id"] == identifier)
     app.text_input(key="alert_query").set_value(alert["case_code"]).run()
     app.button(key=f"inspect_{alert['alert_id']}").click().run()
-    field(app.selectbox, "Trạng thái xử lý").set_value("acknowledged")
-    field(app.text_area, "Ghi chú xử lý").set_value("Synthetic UI verification: alert acknowledged.")
+    field(app.radio, "Trạng thái xử lý").set_value("closed").run()
+    field(app.text_area, "Ghi chú biện pháp khác (nếu có)").set_value("Synthetic UI verification: alert handled.")
     button("Lưu trạng thái").click().run()
     clean()
     alerts = requests.get(f"{args.api_url}/api/v1/alerts", timeout=10).json()
-    assert next(a for a in alerts if a["investigation_id"] == identifier)["status"] == "acknowledged"
+    assert next(a for a in alerts if a["investigation_id"] == identifier)["status"] == "closed"
     button("Mở kết quả điều tra").click().run()
     clean()
     assert app.session_state["nav"] == "Phân tích"
     assert app.session_state["last_result"]["investigation_id"] == identifier
-    print("PASS alert acknowledgment and navigation to investigation result")
+    print("PASS alert handling and navigation to investigation result")
 
     button("Phân tích lại với phạm vi này").click().run()
     clean()

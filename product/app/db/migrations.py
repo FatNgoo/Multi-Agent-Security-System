@@ -26,6 +26,8 @@ def migrate(connection, metadata):
         for name in columns:
             connection.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_{name} ON {table} ({name})"))
     from app.common import iso, suggested_name, utcnow
+    # Legacy open states remain in the audit trail. Only the current status is normalized.
+    connection.execute(text("UPDATE alerts SET status='new' WHERE status IN ('acknowledged', 'investigating')"))
     jobs, files = metadata.tables["investigations"], metadata.tables["datasets"]
     number = connection.scalar(select(func.max(jobs.c.case_number))) or 0
     while True:

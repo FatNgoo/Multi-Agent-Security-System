@@ -90,7 +90,33 @@ def test_review_updates_the_result_alert_groups_and_dashboard(monkeypatch):
 
         ui.button(key="nav_inbox").click().run()
         ui.text_input(key="alert_query").set_value(case["case_code"]).run()
+        assert any("Chưa Xử Lý</span>" in m.value for m in ui.markdown)
         ui.button(key="inspect_" + alert["alert_id"]).click().run()
+        assert not any(e.label == "Theo dõi xử lý" for e in ui.expander)
+        handling = widget(ui.radio, "Trạng thái xử lý")
+        assert handling.options == ["Chưa Xử Lý", "Đã Xử Lý"]
+        handling.set_value("closed").run()
+        option_url = "/api/v1/alerts/" + alert["alert_id"]
+        options = client.get(option_url + "/recommendations").json()
+        assert options[0]["title"] == case["response_plan"]["steps"][0]["title"]
+        widget(ui.checkbox, options[0]["title"]).check()
+        widget(ui.text_area, "Ghi chú biện pháp khác (nếu có)").set_value("Đã trao đổi với chủ máy.")
+        submit("Lưu trạng thái")
+        submit("Danh sách cảnh báo")
+        assert any("Đã Xử Lý</span>" in m.value for m in ui.markdown)
+        ui.button(key="inspect_" + alert["alert_id"]).click().run()
+        assert widget(ui.checkbox, options[0]["title"]).value
+        assert widget(ui.text_area, "Ghi chú biện pháp khác (nếu có)").value == "Đã trao đổi với chủ máy."
+        assert all("Lịch sử xử lý" not in m.value for m in ui.markdown)
+        assert client.patch(option_url, json={"status": "closed", "action_ids": ["missing"]}).status_code == 422
+        assert client.patch(option_url, json={"status": "new", "history_version": 0}).status_code == 409
+        widget(ui.radio, "Trạng thái xử lý").set_value("new").run()
+        assert not ui.checkbox and not ui.text_area
+        submit("Lưu trạng thái")
+        item, = client.get("/api/v1/alerts", params={"alert_id": alert["alert_id"]}).json()
+        assert item["status"] == "new"
+        assert item["history"][-2]["actions"] == [options[0]]
+        assert item["history"][-1]["actions"] == []
         submit("Mở kết quả điều tra")
         assert ui.session_state["last_result"]["risk"]["severity"] == "low"
         assert client.patch(base + "/risk", json={"severity": None, "confidence": "medium", "note": "Tính lại."}).json()["severity"] == "critical"

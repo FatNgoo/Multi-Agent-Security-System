@@ -21,8 +21,8 @@ SOURCES = list(overview_ui.SOURCE_NAMES)
 SOURCE_NAMES = overview_ui.SOURCE_NAMES
 SEVERITIES = ["critical", "high", "medium", "low", "informational", "unknown"]
 LEVELS = dict(zip(SEVERITIES, ["Nghiêm trọng", "Cao", "Trung bình", "Thấp", "Thông tin", "Chưa xác định"]))
-STATUS = {"new": "Mới", "acknowledged": "Đã tiếp nhận", "investigating": "Đang xử lý", "closed": "Đã đóng",
-          "queued": "Đang chờ", "running": "Đang điều tra", "completed": "Hoàn thành", "failed": "Thất bại",
+HANDLING = {"new": "Chưa Xử Lý", "closed": "Đã Xử Lý"}
+STATUS = {"queued": "Đang chờ", "running": "Đang điều tra", "completed": "Hoàn thành", "failed": "Thất bại",
           "cancelled": "Đã hủy", "cancel_requested": "Đang hủy", "pending": "Chưa thực hiện", "in_progress": "Đang thực hiện", "skipped": "Bỏ qua"}
 STATUS.update({"timed_out": "Hết thời gian", "unavailable": "Chưa hoàn tất", "llm_budget_exhausted": "Hết ngân sách AI",
                "iteration_limit": "Chưa đủ lượt xử lý", "insufficient_evidence": "Chưa đủ bằng chứng"})
@@ -850,20 +850,34 @@ def alert_detail(item):
     if st.button("Mở kết quả điều tra", type="primary"):
         open_job(item["investigation_id"], "Phân tích")
         st.rerun()
-    with st.expander("Theo dõi xử lý"):
-        statuses = ["new", "acknowledged", "investigating", "closed"]
-        with st.form(f"alert_review_{item['alert_id']}"):
-            state = st.selectbox("Trạng thái xử lý", statuses, index=statuses.index(item["status"]), format_func=STATUS.get)
-            note = st.text_area("Ghi chú xử lý", max_chars=1000)
-            if st.form_submit_button("Lưu trạng thái"):
-                if not note.strip():
-                    st.warning("Nhập ghi chú xử lý.")
-                elif api("PATCH", f"/api/v1/alerts/{item['alert_id']}", json={"status": state, "note": note.strip()}):
+    history = item.get("history") or []
+    revision = f"{item['alert_id']}_{len(history)}"
+    with st.container(border=True):
+        section("Theo dõi xử lý")
+        state = st.radio("Trạng thái xử lý", list(HANDLING), index=int(item["status"] == "closed"),
+                         format_func=HANDLING.get, horizontal=True, key=f"handling_{revision}")
+        last = history[-1] if history and item["status"] == "closed" else {}
+        options = []
+        if state == "closed":
+            options = api("GET", f"/api/v1/alerts/{item['alert_id']}/recommendations")
+        with st.form(f"alert_review_{revision}_{state}", border=False):
+            selected, note = [], ""
+            if state == "closed":
+                st.markdown("**Biện pháp đề xuất đã áp dụng**")
+                if options == []:
+                    st.caption("Hồ sơ này chưa có biện pháp đề xuất.")
+                applied = {a["id"] for a in last.get("actions", [])}
+                for option in options or []:
+                    if st.checkbox(option["title"], value=option["id"] in applied,
+                                   key=f"applied_{revision}_{option['id']}"):
+                        selected.append(option["id"])
+                    st.caption(option["action"])
+                note = st.text_area("Ghi chú biện pháp khác (nếu có)", value=last.get("note", ""), max_chars=1000)
+            if st.form_submit_button("Lưu trạng thái", disabled=options is None):
+                payload = {"status": state, "note": note.strip(), "action_ids": selected, "history_version": len(history)}
+                if api("PATCH", f"/api/v1/alerts/{item['alert_id']}", json=payload):
                     st.session_state.notice = "Đã cập nhật trạng thái xử lý."
                     st.rerun()
-        for entry in reversed(item.get("history", [])):
-            st.caption(f"{stamp(entry['at'])} · {STATUS.get(entry['status'], entry['status'])}")
-            st.text(entry["note"])
 
 
 @st.fragment(run_every="15s")
@@ -907,7 +921,7 @@ def alerts_page():
                         unsafe_allow_html=True)
             rows = api("GET", "/api/v1/alerts", params={**params, "level": [level], "limit": 5, "offset": page * 5})
             for row in rows or []:
-                label, action = st.columns([4, 1])
+                label, action = st.columns([3, 2], vertical_alignment="center")
                 if row["alert_id"]:
                     detail = f'Cảnh báo đã phát · {stamp(row["alert_created_at"])} · Độ tin cậy {CONFIDENCE[row["confidence"]]}'
                 else:
@@ -920,9 +934,14 @@ def alerts_page():
                     if action.button("Mở hồ sơ", key=f"monitor_{row['investigation_id']}"):
                         open_job(row["investigation_id"], "Phân tích")
                         st.rerun()
-                elif action.button("Xem chi tiết", key=f"inspect_{row['alert_id']}"):
-                    st.session_state.selected_alert = row["alert_id"]
-                    st.rerun()
+                else:
+                    with action.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
+                        state = "closed" if row["status"] == "closed" else "new"
+                        st.markdown(f'<span class="handling-badge {state}">{HANDLING[state]}</span>',
+                                    width="content", unsafe_allow_html=True)
+                        if st.button("Xem chi tiết", key=f"inspect_{row['alert_id']}"):
+                            st.session_state.selected_alert = row["alert_id"]
+                            st.rerun()
             pagination(key, (page + 1) * 5 < total)
 
 
