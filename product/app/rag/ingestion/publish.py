@@ -198,17 +198,28 @@ def discard_failed_staging(build_id):
         return "requires_review"
 
 
-def build(mode="bm25", dry_run=False, rebuild=False, dense=None, *, seed_if_empty=False):
+def starter_input(mode, started):
+    corpus, expected = load_starter()
+    if mode == "hybrid":
+        # The packaged checksum identifies the lexical snapshot, before model-specific chunking.
+        _build("bm25", True, False, None, started, None, corpus, expected)
+        return corpus, None
+    return corpus, expected
+
+
+def build(mode="bm25", dry_run=False, rebuild=False, dense=None, *, seed_if_empty=False, from_starter=False):
     started = time.monotonic()
     if dry_run:
-        return _build(mode, True, rebuild, dense, started, None)
+        inputs = starter_input(mode, started) if from_starter else (None, None)
+        return _build(mode, True, rebuild, dense, started, None, *inputs)
     with publisher(wait=seed_if_empty):
         corpus = expected = None
         if seed_if_empty:
             with SessionLocal() as db:
                 if current := active_snapshot(db):
                     return {"snapshot_id": current, "reused": True}
-            corpus, expected = load_starter()
+        if seed_if_empty or from_starter:
+            corpus, expected = starter_input(mode, started)
         build_id = uuid4().hex
         with SessionLocal.begin() as db:
             db.execute(insert(t.builds).values(id=build_id, started_at=utc_now(), status="staging"))

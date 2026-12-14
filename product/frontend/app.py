@@ -21,12 +21,15 @@ SOURCES = list(overview_ui.SOURCE_NAMES)
 SOURCE_NAMES = overview_ui.SOURCE_NAMES
 SEVERITIES = ["critical", "high", "medium", "low", "informational", "unknown"]
 LEVELS = dict(zip(SEVERITIES, ["Nghiêm trọng", "Cao", "Trung bình", "Thấp", "Thông tin", "Chưa xác định"]))
-STATUS = {"new": "Mới", "acknowledged": "Đã tiếp nhận", "investigating": "Đang xử lý", "closed": "Đã đóng",
-          "queued": "Đang chờ", "running": "Đang điều tra", "completed": "Hoàn thành", "failed": "Thất bại",
+HANDLING = {"new": "Chưa Xử Lý", "closed": "Đã Xử Lý"}
+STATUS = {"queued": "Đang chờ", "running": "Đang điều tra", "completed": "Hoàn thành", "failed": "Thất bại",
           "cancelled": "Đã hủy", "cancel_requested": "Đang hủy", "pending": "Chưa thực hiện", "in_progress": "Đang thực hiện", "skipped": "Bỏ qua"}
 STATUS.update({"timed_out": "Hết thời gian", "unavailable": "Chưa hoàn tất", "llm_budget_exhausted": "Hết ngân sách AI",
                "iteration_limit": "Chưa đủ lượt xử lý", "insufficient_evidence": "Chưa đủ bằng chứng"})
 CONFIDENCE = {"high": "Cao", "medium": "Trung bình", "low": "Thấp"}
+FINDING_CLASSIFICATIONS = {"observed": "Đã ghi nhận trong log", "hypothesis": "Giả thuyết cần xác minh",
+                           "benign_possible": "Có thể là hoạt động hợp lệ"}
+FINDING_AGENTS = {"persistence": "Persistence", "c2": "C2"}
 PHASES = {"verify": "Xác minh", "preserve": "Bảo toàn bằng chứng", "contain": "Cô lập", "remediate": "Khắc phục", "recover": "Khôi phục", "monitor": "Giám sát"}
 NAV_GROUPS = {
     "Giám sát": [("Tổng quan", "space_dashboard"), ("Cảnh báo", "inbox"), ("Thống kê", "monitoring")],
@@ -122,17 +125,11 @@ def kpis(items):
 
 def navigate(page):
     st.session_state.nav = page
+    if page == "Cảnh báo":
+        st.session_state.pop("selected_alert", None)
     if page == "Phân tích":
         open_job(None)
         st.session_state.analysis_view = "list"
-
-
-def open_alerts():
-    st.session_state.alerts_period = "Toàn bộ"
-    st.session_state.alert_status = "new"
-    st.session_state.alerts_page = 0
-    st.session_state.pop("alert_levels", None)
-    navigate("Cảnh báo")
 
 
 def new_investigation():
@@ -161,6 +158,10 @@ def refresh_result(identifier):
     if job:
         st.session_state.last_result = job.get("result")
         st.session_state.terminal_job = job
+    else:
+        # Let job_panel retry the saved result on the next run.
+        st.session_state.terminal_job = None
+        st.session_state.last_result = None
 
 
 def chart_style(chart):
@@ -255,20 +256,25 @@ def findings_view(result):
     if len(findings) > 1:
         priorities = {level: rank for rank, level in enumerate(SEVERITIES)}
         ordered = sorted(range(len(findings)), key=lambda i: priorities.get(findings[i]["severity"], len(priorities)))
+        key = f"finding_{result['investigation_id']}"
+        if (reviewed := st.session_state.pop(key + "_reviewed", None)) is not None:
+            st.session_state[key] = reviewed
         selected = st.selectbox(f"Dấu vết ghi nhận ({len(findings)})", ordered,
-                                format_func=lambda i: FINDING_TITLES.get(findings[i]["rule_id"], findings[i]["title"]),
-                                key=f"finding_{result['investigation_id']}")
+                                format_func=lambda i: f"#{i + 1} · {FINDING_TITLES.get(findings[i]['rule_id'], findings[i]['title'])} · {LEVELS[findings[i]['severity']]}",
+                                key=key)
     item = findings[selected]
     title = FINDING_TITLES.get(item["rule_id"], item["title"])
     note = FINDING_NOTES.get(item["rule_id"], item["severity_reason"])
     st.markdown(f'<div class="finding-card">{badge(item["severity"])}<span class="meta-inline">Độ tin cậy {esc(CONFIDENCE.get(item["confidence"], item["confidence"]))}</span><h3>{esc(title)}</h3><p>{esc(note)}</p></div>', unsafe_allow_html=True)
     with st.expander("Lý do đánh giá & thông tin kỹ thuật"):
         st.write(item["severity_reason"])
-        st.caption(f"{item['agent']} · {item['rule_id']} · {item['classification']}")
+        st.caption(f"Phân loại: {FINDING_CLASSIFICATIONS.get(item['classification'], item['classification'])}")
+        st.caption(f"Tác tử: {FINDING_AGENTS.get(item['agent'], item['agent'])} · Mã quy tắc: `{item['rule_id']}`")
         for mapping in item.get("knowledge_mapping", []):
-            st.caption(f"{mapping['native_id']} · {mapping['provenance']['source_revision']} · {mapping['provenance']['locator']}")
+            st.caption(f"Mã tham chiếu: `{mapping['native_id']}` · Phiên bản nguồn: `{mapping['provenance']['source_revision']}`"
+                       f" · Vị trí trong nguồn: `{mapping['provenance']['locator']}`")
         for reference in item.get("attack", []):
-            st.markdown(f"Kỹ thuật tham chiếu: [{reference['technique_id']} · {reference['name']}]({reference['source']}) · ánh xạ ứng viên")
+            st.markdown(f"Kỹ thuật MITRE ATT&CK có thể liên quan: [{reference['technique_id']} · {reference['name']}]({reference['source']})")
     related = [e for e in result.get("evidence", []) if e["evidence_id"] in item.get("evidence_ids", [])]
     with st.expander(f"Bằng chứng hỗ trợ · {len(related)}"):
         event_table(related, "finding_evidence", 245)
@@ -276,16 +282,18 @@ def findings_view(result):
         with st.expander(f"Giới hạn kết luận · {len(item['limitations'])}"):
             for line in item["limitations"]:
                 st.write(f"• {line}")
-    with st.expander("Đánh giá lại mức nguy hiểm"):
+    with st.expander("Đánh giá lại dấu vết đã chọn"):
         with st.form(f"review_{item['id']}"):
             severity = st.selectbox("Mức nguy hiểm sau đánh giá", SEVERITIES, index=SEVERITIES.index(item["severity"]), format_func=LEVELS.get)
-            note = st.text_area("Lý do điều chỉnh", placeholder="Ghi rõ ngữ cảnh và bằng chứng hỗ trợ…", max_chars=2000)
+            note = st.text_area("Lý do điều chỉnh", placeholder="Ghi rõ ngữ cảnh và bằng chứng hỗ trợ…", max_chars=1000)
             if st.form_submit_button("Lưu đánh giá", type="primary"):
                 if not note.strip():
                     st.warning("Nhập lý do để lưu đánh giá và nhật ký thay đổi.")
                 elif api("PATCH", f"/api/v1/investigations/{result['investigation_id']}/findings/{item['id']}", json={"severity": severity, "note": note.strip()}):
+                    if len(findings) > 1:
+                        st.session_state[key + "_reviewed"] = selected
                     refresh_result(result["investigation_id"])
-                    st.session_state.notice = "Đã lưu đánh giá mức nguy hiểm."
+                    st.session_state.notice = f"Đã lưu mức {LEVELS[severity]} cho dấu vết #{selected + 1}."
                     st.rerun()
 
 
@@ -493,7 +501,45 @@ def results_view(result):
     evidence = result.get("evidence", [])
     sources = {e["source"] for e in evidence}
     host = scope.get("host") or scope.get("ip") or f"{len(result.get('dataset_ids') or [result.get('dataset_id')])} tệp log"
-    st.markdown(f'<div class="result-heading"><h2>{esc(host)}</h2><span>Mức ưu tiên {badge(severity)}</span></div>', unsafe_allow_html=True)
+    risk = result.get("risk", {})
+    review = risk.get("case_review")
+    basis = "Theo đánh giá của chuyên viên" if review else "Theo dấu vết có mức nguy hiểm cao nhất"
+    if not review and not result.get("findings"):
+        basis = "Chưa ghi nhận dấu vết đủ để xếp mức nguy hiểm"
+    st.markdown(f'<div class="case-risk {esc(severity)}"><div><span>Mức nguy hiểm của cuộc điều tra</span>'
+                f'<strong>{esc(LEVELS.get(severity, severity))}</strong><small>{esc(basis)}</small></div>'
+                f'<div class="risk-scope">{esc(host)}<br>{len(result.get("findings", [])):,} dấu vết</div></div>', unsafe_allow_html=True)
+    if review:
+        st.write("Lý do đánh giá:", review["note"])
+    if (result.get("timings") or {}).get("alert_created_at"):
+        alert_level = risk.get("alert_severity")
+        st.caption("Đã tạo cảnh báo" + (f" · Mức {LEVELS[alert_level]}" if alert_level else "")
+                   + f" · {stamp(result['timings']['alert_created_at'])}")
+        if risk.get("meets_alert_threshold") is False:
+            st.caption("Mức hiện tại thấp hơn ngưỡng phát cảnh báo hoặc độ tin cậy chưa đạt ngưỡng. Cảnh báo đã phát vẫn được lưu để theo dõi lịch sử.")
+    elif not result.get("findings") and not review:
+        st.caption("Chưa tạo cảnh báo vì lượt phân tích chưa ghi nhận dấu vết.")
+    else:
+        policy = risk.get("alert_policy")
+        detail = (f"Ngưỡng tạo cảnh báo: mức {LEVELS[policy['severity']]}, độ tin cậy {CONFIDENCE[policy['confidence']]} trở lên."
+                  if policy else "Kết quả đã lưu chưa ghi nhận cảnh báo đạt ngưỡng.")
+        st.caption(f"Chưa tạo cảnh báo. {detail}")
+    with st.expander("Đánh giá lại mức nguy hiểm của cuộc điều tra"):
+        with st.form(f"case_risk_{result['investigation_id']}"):
+            options = ["auto", *SEVERITIES] if review else SEVERITIES
+            selection = st.selectbox("Mức chung sau đánh giá", options, index=options.index(severity),
+                                     format_func=lambda s: LEVELS.get(s, "Tính lại từ các dấu vết"))
+            confidence = st.selectbox("Độ tin cậy của đánh giá", list(CONFIDENCE), format_func=CONFIDENCE.get,
+                                      index=list(CONFIDENCE).index((review or {}).get("confidence", "medium")))
+            reason = st.text_area("Căn cứ đánh giá mức chung", max_chars=1000)
+            if st.form_submit_button("Lưu mức của cuộc điều tra", type="primary"):
+                if not reason.strip():
+                    st.warning("Nhập căn cứ đánh giá để lưu vào nhật ký.")
+                elif api("PATCH", f"/api/v1/investigations/{result['investigation_id']}/risk",
+                         json={"severity": None if selection == "auto" else selection, "confidence": confidence, "note": reason.strip()}):
+                    refresh_result(result["investigation_id"])
+                    st.session_state.notice = "Đã cập nhật mức chung và đối chiếu ngưỡng cảnh báo."
+                    st.rerun()
     st.caption(f"{len(evidence):,} bản ghi · {stamp(scope.get('start_time'), True)} – {stamp(scope.get('end_time'), True)} UTC")
     coverage = result.get("coverage") or {}
     for warning in result.get("warnings", []):
@@ -553,7 +599,7 @@ def count_bars(counts, labels, colors):
                     unsafe_allow_html=True)
 
 
-def open_metric_records(page, window):
+def open_metric_records(page, window, levels=()):
     key = "cases" if page == "Phân tích" else "alerts"
     st.session_state[f"{key}_period"] = "Tùy chọn" if window else "Toàn bộ"
     for side, field in (("from", "start_time"), ("to", "end_time")):
@@ -562,9 +608,10 @@ def open_metric_records(page, window):
             st.session_state[f"{key}_{side}_day"] = value.date()
             st.session_state[f"{key}_{side}_time"] = value.time().isoformat()
     if key == "alerts":
-        st.session_state.alert_status = "all"
-        st.session_state.alert_levels = []
-        st.session_state.alerts_page = 0
+        st.session_state.alert_scope = "monitor"
+        st.session_state.alert_levels = list(levels)
+        st.session_state.alert_query = ""
+        st.session_state.alert_confidence = []
     else:
         st.session_state.history_page = 0
     navigate(page)
@@ -580,11 +627,11 @@ def metrics_view():
     jobs, alerts = metrics["investigations"], metrics["alerts"]
     total = sum(jobs.values())
     done = jobs.get("completed", 0)
-    backlog = sum(alerts.values()) - alerts.get("closed", 0)
+    priority = sum(metrics["severity"].get(level, 0) for level in ("critical", "high"))
     dashboard_cards([
         ("Lượt phân tích", total, f'{sum(jobs.get(s, 0) for s in ("queued", "running"))} đang chờ hoặc chạy', "violet", "◎"),
         ("Hoàn thành", f"{done / total:.0%}" if total else "—", f"{done} trên {total} lượt", "teal", "✓"),
-        ("Cảnh báo còn mở", backlog, f'{alerts.get("new", 0)} chờ tiếp nhận', "amber", "◷"),
+        ("Cảnh báo ưu tiên cao", priority, f'Cao hoặc Nghiêm trọng · trên {sum(alerts.values())} cảnh báo trong kỳ', "rose", "!"),
         ("Bản ghi đã nhập", f'{metrics["events"]:,}', f'{metrics["datasets"]:,} tệp trong kỳ', "blue", "▤")])
     with st.container(border=True):
         section("Số lượt phân tích và cảnh báo theo ngày", "Ngày tạo theo UTC")
@@ -593,8 +640,9 @@ def metrics_view():
         if days:
             rows = [{"Ngày": day, "Loại": label, "Số lượng": data.get(day, 0)}
                     for day in days for label, data in series.items()]
-            chart = alt.Chart(pd.DataFrame(rows)).mark_bar().encode(
-                x=alt.X("Ngày:O", axis=alt.Axis(labelOverlap=True)), y=alt.Y("Số lượng:Q", stack=None),
+            chart = alt.Chart(pd.DataFrame(rows)).mark_bar(**({"size": 28} if len(days) < 5 else {})).encode(
+                x=alt.X("Ngày:O", axis=alt.Axis(labelOverlap=True, labelAngle=0 if len(days) < 6 else -35)),
+                y=alt.Y("Số lượng:Q", stack=None, axis=alt.Axis(tickMinStep=1)),
                 xOffset="Loại:N", color=alt.Color("Loại:N", scale=alt.Scale(domain=list(series), range=["#6555ad", "#c36b23"])),
                 tooltip=["Ngày", "Loại", "Số lượng"]).properties(height=235)
             st.altair_chart(chart_style(chart), width="stretch")
@@ -602,6 +650,8 @@ def metrics_view():
             st.caption("Chưa có lượt phân tích hoặc cảnh báo trong kỳ.")
     left, right = st.columns(2)
     with left, st.container(border=True):
+        colors = {"critical": "#b53457", "high": "#cd6225", "medium": "#ac821a", "low": "#307a93",
+                  "informational": "#56718a", "unknown": "#76818c"}
         section("Trạng thái các lượt phân tích")
         count_bars(jobs, STATUS, {"completed": "#228573", "failed": "#b74a5b", "running": "#497aca"})
         if jobs:
@@ -611,11 +661,13 @@ def metrics_view():
             st.caption("Chưa có lượt phân tích trong kỳ.")
     with right, st.container(border=True):
         section("Cảnh báo theo mức nguy hiểm")
-        count_bars({s: metrics["severity"][s] for s in SEVERITIES if s in metrics["severity"]}, LEVELS,
-                   {"critical": "#b53457", "high": "#cd6225", "medium": "#ac821a", "low": "#307a93"})
+        count_bars({s: metrics["severity"][s] for s in SEVERITIES if s in metrics["severity"]}, LEVELS, colors)
         if alerts:
             st.button("Xem các cảnh báo trong kỳ", icon=":material/arrow_forward:",
                       on_click=open_metric_records, args=("Cảnh báo", window))
+            if priority:
+                st.button("Mở nhóm Cao và Nghiêm trọng", on_click=open_metric_records,
+                          args=("Cảnh báo", window, ("critical", "high")))
         else:
             st.caption("Chưa có cảnh báo trong kỳ.")
     with st.container(border=True):
@@ -790,69 +842,107 @@ def scope_form(datasets):
             st.error(f"Kiểm tra lại phạm vi: {exc}")
 
 
+def alert_detail(item):
+    st.markdown(f'<div class="alert-heading {esc(item["severity"])}"><small>{esc(item["case_code"])}</small>'
+                f'<h2>{esc(item["name"])}</h2>{badge(item["severity"])}</div>', unsafe_allow_html=True)
+    st.write(f"Độ tin cậy: {CONFIDENCE[item['confidence']]}")
+    st.caption(f"Phát hiện: {stamp(item['detected_at'])} · Tạo cảnh báo: {stamp(item['alert_created_at'])}")
+    if st.button("Mở kết quả điều tra", type="primary"):
+        open_job(item["investigation_id"], "Phân tích")
+        st.rerun()
+    history = item.get("history") or []
+    revision = f"{item['alert_id']}_{len(history)}"
+    with st.container(border=True):
+        section("Theo dõi xử lý")
+        state = st.radio("Trạng thái xử lý", list(HANDLING), index=int(item["status"] == "closed"),
+                         format_func=HANDLING.get, horizontal=True, key=f"handling_{revision}")
+        last = history[-1] if history and item["status"] == "closed" else {}
+        options = []
+        if state == "closed":
+            options = api("GET", f"/api/v1/alerts/{item['alert_id']}/recommendations")
+        with st.form(f"alert_review_{revision}_{state}", border=False):
+            selected, note = [], ""
+            if state == "closed":
+                st.markdown("**Biện pháp đề xuất đã áp dụng**")
+                if options == []:
+                    st.caption("Hồ sơ này chưa có biện pháp đề xuất.")
+                applied = {a["id"] for a in last.get("actions", [])}
+                for option in options or []:
+                    if st.checkbox(option["title"], value=option["id"] in applied,
+                                   key=f"applied_{revision}_{option['id']}"):
+                        selected.append(option["id"])
+                    st.caption(option["action"])
+                note = st.text_area("Ghi chú biện pháp khác (nếu có)", value=last.get("note", ""), max_chars=1000)
+            if st.form_submit_button("Lưu trạng thái", disabled=options is None):
+                payload = {"status": state, "note": note.strip(), "action_ids": selected, "history_version": len(history)}
+                if api("PATCH", f"/api/v1/alerts/{item['alert_id']}", json=payload):
+                    st.session_state.notice = "Đã cập nhật trạng thái xử lý."
+                    st.rerun()
+
+
+@st.fragment(run_every="15s")
 def alerts_page():
-    statuses = ["new", "acknowledged", "investigating", "closed"]
-    a, b = st.columns(2)
-    with a:
-        window = range_filter("alerts", "Thời gian tạo cảnh báo")
-    with b:
-        levels = st.multiselect("Mức nguy hiểm", SEVERITIES, format_func=LEVELS.get, key="alert_levels",
-                                placeholder="Tất cả mức nguy hiểm")
+    with st.container(border=True):
+        search, period = st.columns([1.4, 1])
+        query = search.text_input("Tìm cảnh báo", placeholder="Tên cuộc điều tra, mã DT, host hoặc IP", max_chars=255, key="alert_query")
+        window = range_filter("alerts", "Thời gian phát cảnh báo hoặc hoàn tất điều tra (UTC)", control=period)
+        kind, left, right = st.columns(3)
+        scopes = {"monitor": "Tất cả", "issued": "Cảnh báo đã phát", "unalerted": "Hồ sơ chưa phát cảnh báo"}
+        scope = kind.selectbox("Hiển thị", list(scopes), format_func=scopes.get, key="alert_scope")
+        levels = left.multiselect("Mức nguy hiểm", SEVERITIES, format_func=LEVELS.get, key="alert_levels",
+                                  placeholder="Tất cả mức")
+        confidence_labels = {**CONFIDENCE, "unrated": "Chưa có đánh giá"}
+        confidence = right.multiselect("Độ tin cậy của cảnh báo", list(confidence_labels), format_func=confidence_labels.get,
+                                       key="alert_confidence", placeholder="Tất cả độ tin cậy")
     if window is None:
         return
-    params = {**window, "level": levels}
-    counts = api("GET", "/api/v1/alerts/summary", params=params)
-    if counts is not None:
-        dashboard_cards([(STATUS[state], counts.get(state, 0), hint, tone, icon)
-                         for state, hint, tone, icon in [
-                             ("new", "Chờ tiếp nhận", "rose", "!"), ("acknowledged", "Đã ghi nhận", "blue", "◉"),
-                             ("investigating", "Đang xác minh", "amber", "◷"), ("closed", "Hoàn tất xử lý", "teal", "✓")]])
-    st.session_state.setdefault("alert_status", "all")
-    state = st.segmented_control("Hàng đợi cảnh báo", ["all", *statuses], required=True,
-                                 key="alert_status", format_func=lambda s: STATUS.get(s, "Tất cả"))
-    reset_paging("alerts_page", (state, tuple(levels), filter_signature("alerts", window)))
-    if state != "all":
-        params["status"] = state
-    items = api("GET", "/api/v1/alerts", params={**params, "limit": 21, "offset": st.session_state.get("alerts_page", 0) * 20})
-    if items is None:
+    params = {**window, "level": levels, "q": query, "confidence": confidence, "scope": scope}
+    counts = api("GET", "/api/v1/alerts/summary", params={**params, "group_by": "severity"})
+    if counts is None:
         return
-    alerts = items[:20]
-    if alerts:
-        inbox, detail = st.columns([1, 1.45], gap="medium")
-        with inbox, st.container(border=True, key="inbox_list"):
-            section("Danh sách cảnh báo")
-            by_id = {a["alert_id"]: a for a in alerts}
-            def label(identifier):
-                a = by_id[identifier]
-                return (f'{a["case_code"]} · {a["name"]}  '
-                        f'\n{LEVELS[a["severity"]]} · {STATUS[a["status"]]} · {stamp(a.get("alert_created_at"), True)} UTC')
-            selected = st.radio("Danh sách cảnh báo", list(by_id), format_func=label,
-                                key="inbox_selection", label_visibility="collapsed")
-        item = by_id[selected]
-        with detail, st.container(border=True, key="alert_inspector"):
-            st.markdown(f'<div class="alert-heading {esc(item["severity"])}"><small>{esc(item["case_code"])}</small><h2>{esc(item["name"])}</h2>'
-                        f'{badge(item["severity"])}</div>', unsafe_allow_html=True)
-            st.caption(f'{STATUS[item["status"]]} · Độ tin cậy {CONFIDENCE.get(item["confidence"], item["confidence"])}')
-            st.button("Mở kết quả điều tra", on_click=open_job, args=(item["investigation_id"], "Phân tích"))
-            with st.form(f"alert_review_{item['alert_id']}_{item['status']}", border=False):
-                next_state = st.selectbox("Chuyển trạng thái", statuses, index=statuses.index(item["status"]), format_func=STATUS.get)
-                note = st.text_area("Ghi chú xử lý cảnh báo", max_chars=2000)
-                if st.form_submit_button("Lưu trạng thái", type="primary"):
-                    if not note.strip():
-                        st.warning("Nhập ghi chú để lưu trạng thái cảnh báo.")
-                    elif api("PATCH", f"/api/v1/alerts/{item['alert_id']}", json={"status": next_state, "note": note.strip()}):
-                        st.session_state.notice = "Đã cập nhật trạng thái cảnh báo."
-                        st.rerun()
-            with st.expander("Thời gian và lịch sử xử lý"):
-                st.caption(f'Phát hiện {stamp(item.get("detected_at"))} · Tạo cảnh báo {stamp(item.get("alert_created_at"))}')
-                st.caption(f'Từ phát hiện đến cảnh báo · {ms(item.get("detection_to_alert_ms"))}')
-                if item.get("history"):
-                    st.dataframe(item["history"], hide_index=True, width="stretch")
+    visible = [s for s in SEVERITIES if not levels or s in levels]
+    st.caption(f"{sum(counts.values()):,} kết quả khớp bộ lọc · Cập nhật mỗi 15 giây")
+    for col, level in zip(st.columns(len(visible)), visible):
+        col.markdown(f'<div class="severity-count {level}"><span>{LEVELS[level]}</span><b>{counts.get(level, 0):,}</b></div>',
+                     unsafe_allow_html=True)
+    if not counts:
+        st.info("Không có kết quả phù hợp. Bạn có thể đổi khoảng thời gian hoặc bộ lọc.")
+        return
+    for level in visible:
+        total = counts.get(level, 0)
+        if not total:
+            continue
+        key = f"alerts_page_{level}"
+        reset_paging(key, (scope, query, tuple(levels), tuple(confidence), filter_signature("alerts", window)))
+        page = min(st.session_state.get(key, 0), (total - 1) // 5)
+        st.session_state[key] = page
+        with st.container(border=True):
+            st.markdown(f'<div class="severity-group {level}"><strong>{LEVELS[level]}</strong><span>{total:,} kết quả</span></div>',
+                        unsafe_allow_html=True)
+            rows = api("GET", "/api/v1/alerts", params={**params, "level": [level], "limit": 5, "offset": page * 5})
+            for row in rows or []:
+                label, action = st.columns([3, 2], vertical_alignment="center")
+                if row["alert_id"]:
+                    detail = f'Cảnh báo đã phát · {stamp(row["alert_created_at"])} · Độ tin cậy {CONFIDENCE[row["confidence"]]}'
                 else:
-                    st.caption("Chưa có thay đổi trạng thái.")
-    else:
-        st.info("Không có cảnh báo phù hợp.")
-    pagination("alerts_page", len(items) > 20)
+                    date_label = "Hoàn tất" if row["finished_at"] else "Tạo hồ sơ"
+                    detail = f'Chưa phát cảnh báo · {date_label} {stamp(row["recorded_at"])}'
+                label.markdown(f'<div class="case-entry"><strong>{esc(row["name"])}</strong>'
+                               f'<span>{esc(row["case_code"])} · {esc(detail)}</span></div>',
+                               unsafe_allow_html=True)
+                if not row["alert_id"]:
+                    if action.button("Mở hồ sơ", key=f"monitor_{row['investigation_id']}"):
+                        open_job(row["investigation_id"], "Phân tích")
+                        st.rerun()
+                else:
+                    with action.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
+                        state = "closed" if row["status"] == "closed" else "new"
+                        st.markdown(f'<span class="handling-badge {state}">{HANDLING[state]}</span>',
+                                    width="content", unsafe_allow_html=True)
+                        if st.button("Xem chi tiết", key=f"inspect_{row['alert_id']}"):
+                            st.session_state.selected_alert = row["alert_id"]
+                            st.rerun()
+            pagination(key, (page + 1) * 5 < total)
 
 
 def filter_signature(key, window):
@@ -920,6 +1010,13 @@ def system_status():
             st.json(health, expanded=1)
 
 
+@st.fragment(run_every="30s")
+def overview_page():
+    if st.session_state.get("nav", "Tổng quan") != "Tổng quan":
+        st.rerun()
+    overview_ui.render(api, navigate, open_job, open_metric_records, LEVELS)
+
+
 page = st.session_state.get("nav", "Tổng quan")
 if page not in {name for group in NAV_GROUPS.values() for name, _ in group}:
     page = "Tổng quan"
@@ -935,7 +1032,7 @@ with st.sidebar:
 if st.session_state.get("notice"):
     st.toast(st.session_state.pop("notice"), icon=":material/check_circle:")
 if page == "Tổng quan":
-    overview_ui.render(api, navigate, open_alerts, open_job, job_rows)
+    overview_page()
 elif page == "Nhập log":
     import_ui.render(api, analyze_import, navigate)
 elif page == "Phân tích":
@@ -947,7 +1044,15 @@ elif page == "Phân tích":
     investigation_page()
 elif page == "Cảnh báo":
     st.title("Bảng giám sát cảnh báo")
-    alerts_page()
+    if selected_alert := st.session_state.get("selected_alert"):
+        st.button("Danh sách cảnh báo", icon=":material/arrow_back:", on_click=navigate, args=("Cảnh báo",))
+        items = api("GET", "/api/v1/alerts", params={"alert_id": selected_alert, "limit": 1})
+        if items:
+            alert_detail(items[0])
+        elif items == []:
+            st.info("Cảnh báo này không còn trong danh sách.")
+    else:
+        alerts_page()
 elif page == "Kho log":
     st.title("Kho log")
     datasets_page()

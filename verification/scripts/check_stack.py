@@ -34,7 +34,7 @@ def main():
         metrics.raise_for_status()
         assert metrics.json()["detection_to_alert"]["samples"] >= 1
         alert = next(a for a in client.get("/api/v1/alerts").json() if a["investigation_id"] == identifier)
-        client.patch(f"/api/v1/alerts/{alert['alert_id']}", json={"status": "acknowledged", "note": "Synthetic stack verification"}).raise_for_status()
+        client.patch(f"/api/v1/alerts/{alert['alert_id']}", json={"status": "closed", "note": "Synthetic stack verification"}).raise_for_status()
         finding = result["findings"][0]
         client.patch(f"/api/v1/investigations/{identifier}/findings/{finding['id']}", json={
             "recommendation_id": finding["recommendations"][0]["id"], "recommendation_status": "completed",

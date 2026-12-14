@@ -5,11 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from uuid import uuid4
 from sqlalchemy import select, update, func, text
-from app.services.risk import SEVERITY_ORDER
+from app.services.alerts import sync_alert
 from app.config import settings
 from app.common import iso, utcnow, utc, suggested_name
 from app.db.database import SessionLocal
-from app.db.models import Dataset, Investigation, Finding, Alert
+from app.db.models import Dataset, Investigation, Finding
 from app.schemas.investigation import InvestigationRequest
 from app.tools.correlation import match_observations
 from app.tools.shared import SharedTools, BudgetExceeded, Cancelled
@@ -141,19 +141,7 @@ def run_claimed_job(identifier, owner):
             job.finished_at = utcnow()
             result["timings"].update(started_at=iso(job.started_at), finished_at=iso(job.finished_at),
                                       total_ms=round((utc(job.finished_at) - utc(job.started_at)).total_seconds() * 1000, 3))
-            confidence_order = {"low": 0, "medium": 1, "high": 2}
-            eligible = [f for f in findings if SEVERITY_ORDER[f["severity"]] >= SEVERITY_ORDER[settings.alert_min_severity]
-                        and confidence_order[f["confidence"]] >= confidence_order[settings.alert_min_confidence]]
-            if eligible:
-                created = utcnow()
-                detected = datetime.fromisoformat(state["detected_at"])
-                latency = max(0, (created - detected).total_seconds() * 1000)
-                alert_severity = max((f["severity"] for f in eligible), key=SEVERITY_ORDER.get)
-                confidence = max((f["confidence"] for f in eligible if f["severity"] == alert_severity), key=confidence_order.get)
-                db.add(Alert(id=str(uuid4()), investigation_id=identifier, severity=alert_severity,
-                             confidence=confidence, status="new", detected_at=detected, created_at=created,
-                             detection_to_alert_ms=latency, history=[]))
-                result["timings"].update(alert_created_at=iso(created), detection_to_alert_ms=round(latency, 3))
+            sync_alert(db, job, result)
             job.severity = result["risk"]["severity"]
             job.status, job.progress, job.result, job.lease_until = "completed", "completed", result, None
             for item in findings:

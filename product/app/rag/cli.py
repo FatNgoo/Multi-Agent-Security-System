@@ -32,6 +32,7 @@ def main():
         cmd = commands.add_parser(name)
         cmd.add_argument("--mode", choices=["bm25", "hybrid"], default="bm25")
         cmd.add_argument("--dry-run", action="store_true")
+        cmd.add_argument("--from-starter", action="store_true", help="Index the bundled knowledge corpus")
     commands.add_parser("rollback").add_argument("--snapshot-id", required=True)
     commands.add_parser("package-bm25").add_argument("--output", type=Path, required=True)
     commands.add_parser("status")
@@ -65,7 +66,8 @@ def main():
         if not getattr(args, "dry_run", False):
             init_db()
         if args.command in {"ingest", "rebuild"}:
-            result = build(args.mode, args.dry_run, rebuild=args.command == "rebuild")
+            result = build(args.mode, args.dry_run, rebuild=args.command == "rebuild",
+                           from_starter=args.from_starter)
         elif args.command == "rollback":
             result = rollback(args.snapshot_id)
         elif args.command == "status":

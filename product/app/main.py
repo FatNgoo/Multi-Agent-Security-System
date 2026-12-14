@@ -8,15 +8,17 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import PlainTextResponse
 from pydantic import AwareDatetime
-from sqlalchemy import String, cast, select, func, text, insert, or_
+from sqlalchemy import String, cast, select, func, text, insert, or_, case
 from app.config import settings
 from app.common import case_code, configure_logging, iso, utc, utcnow
 from app.ingestion.upload import LogImport
 from app.db.database import SessionLocal, init_db, engine
 from app.db.models import Dataset, Event, event_source, Investigation, Finding, Alert, AuditEntry
 from app.schemas.investigation import CaseRename, InvestigationRequest, InvestigationResponse
-from app.schemas.domain import AlertUpdate, ReviewUpdate
+from app.schemas.domain import AlertUpdate, CaseRiskReview, ReviewUpdate
+from app.services.alerts import handling_options, sync_alert
 from app.services.investigations import create_job, run_claimed_job, JobWorker
+from app.services.finding_text import finding_for_display
 from app.services.reports import markdown_report
 from app.services.overview import overview
 from app.tools.shared import SharedTools, serialize_event
@@ -199,7 +201,12 @@ def case_identity(job):
 
 
 def named_result(job):
-    return {**job.result, **case_identity(job)} if job.result else None
+    if not job.result:
+        return None
+    result = {**job.result, **case_identity(job)}
+    if "findings" in result:
+        result["findings"] = [finding_for_display(item) for item in result["findings"]]
+    return result
 
 
 @app.post("/api/v1/investigate", response_model=InvestigationResponse)
@@ -222,6 +229,7 @@ def enqueue(request: InvestigationRequest):
 
 @app.get("/api/v1/investigations")
 def history(response: Response, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+            sort: Literal["recent", "severity"] = "recent",
             q: str = Query("", max_length=255), status: str | None = None, window=Depends(time_range)):
     primary = func.coalesce(Investigation.request["dataset_id"].as_string(),
                             Investigation.request["dataset_ids"][0].as_string())
@@ -240,6 +248,8 @@ def history(response: Response, limit: int = Query(50, ge=1, le=200), offset: in
         query = query.where(or_(*conditions))
     with SessionLocal() as db:
         response.headers["X-Total-Count"] = str(db.scalar(select(func.count()).select_from(query.subquery())))
+        if sort == "severity":
+            query = query.order_by(case(SEVERITY_ORDER, value=Investigation.severity, else_=-2).desc())
         rows = db.execute(query.order_by(Investigation.created_at.desc(), Investigation.id).offset(offset).limit(limit))
         return [{"investigation_id": r.id, "case_code": case_code(r.case_number), "name": r.name,
                  "filename": r.filename, "status": r.status, "progress": r.progress,
@@ -284,34 +294,73 @@ def export_report(identifier: str, format: Literal["json", "markdown"] = "json")
         return named_result(job)
 
 
-def alert_filters(level: list[str] | None = Query(None), window=Depends(time_range)):
-    filters = between(Alert.created_at, window)
+def alert_entries(level: list[str] | None = Query(None), confidence: list[str] | None = Query(None),
+                  q: str = Query("", max_length=255), status: str | None = None, alert_id: str | None = Query(None, max_length=36),
+                  scope: Literal["issued", "monitor", "unalerted"] = "issued", window=Depends(time_range)):
+    severity = func.coalesce(Alert.severity, Investigation.severity)
+    recorded_at = func.coalesce(Alert.created_at, Investigation.finished_at, Investigation.created_at)
+    query = select(
+        Alert.id.label("alert_id"), Investigation.id.label("investigation_id"), Investigation.name,
+        Investigation.case_number, severity.label("severity"), Alert.confidence,
+        func.coalesce(Alert.status, "not_issued").label("status"), Alert.detected_at,
+        Alert.created_at.label("alert_created_at"), recorded_at.label("recorded_at"), Investigation.finished_at,
+        Alert.acknowledged_at, Alert.detection_to_alert_ms, Alert.history,
+    ).select_from(Investigation).join(Alert, Alert.investigation_id == Investigation.id, isouter=scope != "issued")
+    filters = between(recorded_at, window)
+    if scope != "issued":
+        tracking_case = ((Investigation.status == "completed") & Investigation.severity.in_(["informational", "unknown"])
+                         & Alert.id.is_(None))
+        filters.append(tracking_case if scope == "unalerted" else or_(Alert.id.is_not(None), tracking_case))
     if level:
-        filters.append(Alert.severity.in_(level))
-    return filters
+        filters.append(severity.in_(level))
+    if confidence:
+        filters.append(func.coalesce(Alert.confidence, "unrated").in_(confidence))
+    if status:
+        filters.append(func.coalesce(Alert.status, "not_issued") == status)
+    if alert_id:
+        filters.append(Alert.id == alert_id)
+    if term := q.strip():
+        matches = [col.icontains(term, autoescape=True) for col in
+                   (Investigation.name, Investigation.id, Investigation.request["host"].as_string(),
+                    Investigation.request["ip"].as_string(), Alert.id)]
+        if code := re.fullmatch(r"(?:DT-)?(\d{1,12})", term, re.IGNORECASE):
+            matches.append(Investigation.case_number == int(code[1]))
+        filters.append(or_(*matches))
+    return query.where(*filters).subquery()
 
 
 @app.get("/api/v1/alerts/summary")
-def alert_summary(filters=Depends(alert_filters)):
+def alert_summary(group_by: Literal["status", "severity"] = "status", entries=Depends(alert_entries)):
     with SessionLocal() as db:
-        rows = db.execute(select(Alert.status, func.count()).where(*filters).group_by(Alert.status))
+        group = entries.c[group_by]
+        rows = db.execute(select(group, func.count()).group_by(group))
         return dict(rows.all())
 
 
 @app.get("/api/v1/alerts")
-def alerts(response: Response, status: str | None = None, limit: int = Query(100, ge=1, le=500),
-           offset: int = Query(0, ge=0), filters=Depends(alert_filters)):
+def alerts(response: Response, limit: int = Query(100, ge=1, le=500),
+           offset: int = Query(0, ge=0), entries=Depends(alert_entries)):
     with SessionLocal() as db:
-        query = select(Alert, Investigation.name, Investigation.case_number).join(Investigation).where(*filters)
-        if status:
-            query = query.where(Alert.status == status)
-        response.headers["X-Total-Count"] = str(db.scalar(select(func.count()).select_from(query.subquery())))
-        rows = db.execute(query.order_by(Alert.created_at.desc(), Alert.id).offset(offset).limit(limit))
-        return [{"alert_id": a.id, "investigation_id": a.investigation_id, "case_code": case_code(number),
-                 "name": name, "severity": a.severity, "confidence": a.confidence, "status": a.status,
-                 "detected_at": iso(a.detected_at), "alert_created_at": iso(a.created_at),
-                 "acknowledged_at": iso(a.acknowledged_at), "detection_to_alert_ms": a.detection_to_alert_ms,
-                 "history": a.history} for a, name, number in rows]
+        response.headers["X-Total-Count"] = str(db.scalar(select(func.count()).select_from(entries)))
+        rows = db.execute(select(entries).order_by(entries.c.recorded_at.desc(), entries.c.alert_id, entries.c.investigation_id)
+                          .offset(offset).limit(limit)).mappings()
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["case_code"] = case_code(item.pop("case_number"))
+            for field in ("detected_at", "alert_created_at", "recorded_at", "finished_at", "acknowledged_at"):
+                item[field] = iso(item[field])
+            items.append(item)
+        return items
+
+
+@app.get("/api/v1/alerts/{identifier}/recommendations")
+def alert_recommendations(identifier: str):
+    with SessionLocal() as db:
+        result = db.scalar(select(Investigation.result).join(Alert).where(Alert.id == identifier))
+        if result is None:
+            raise HTTPException(404, "Alert not found")
+        return list(handling_options(result).values())
 
 
 @app.patch("/api/v1/alerts/{identifier}")
@@ -322,11 +371,58 @@ def update_alert(identifier: str, request: AlertUpdate):
         alert = db.scalar(select(Alert).where(Alert.id == identifier).with_for_update())
         if alert is None:
             raise HTTPException(404, "Alert not found")
-        alert.history = [*alert.history, {**request.model_dump(), "at": iso(utcnow()), "previous_status": alert.status}]
+        note = request.note.strip()
+        if request.status != "closed" and (request.action_ids or note):
+            raise HTTPException(422, "Chỉ ghi biện pháp đã áp dụng khi chọn Đã Xử Lý.")
+        actions = []
+        if request.action_ids:
+            result = db.scalar(select(Investigation.result).where(Investigation.id == alert.investigation_id))
+            options = handling_options(result)
+            if not set(request.action_ids) <= options.keys():
+                raise HTTPException(422, "Biện pháp đã chọn không thuộc đề xuất của hồ sơ này.")
+            actions = [options[key] for key in dict.fromkeys(request.action_ids)]
+        last = alert.history[-1] if alert.history else {}
+        if alert.status == request.status and last.get("note", "") == note and last.get("actions", []) == actions:
+            return {"alert_id": identifier, "status": alert.status}
+        if request.history_version is not None and request.history_version != len(alert.history):
+            raise HTTPException(409, "Cảnh báo vừa được cập nhật. Hãy tải lại để xem thay đổi trước khi lưu.")
+        alert.history = [*alert.history, {"status": request.status, "note": note, "actions": actions,
+                                         "actor": request.actor, "at": iso(utcnow()), "previous_status": alert.status}]
         alert.status = request.status
-        if request.status in {"acknowledged", "investigating", "closed"} and alert.acknowledged_at is None:
+        if request.status == "closed" and alert.acknowledged_at is None:
             alert.acknowledged_at = utcnow()
         return {"alert_id": identifier, "status": alert.status}
+
+
+def update_reviewed_risk(db, job, result):
+    risk = result["risk"]
+    review = risk.get("case_review")
+    risk["severity"] = review["severity"] if review else max(
+        (f["severity"] for f in result["findings"]), key=SEVERITY_ORDER.get, default="unknown")
+    risk["reason"] = review["note"] if review else "Mức chung được lấy theo dấu vết có mức nguy hiểm cao nhất."
+    job.severity = risk["severity"]
+    result["summary"] = (f"Đã ghi nhận {len(result['findings'])} dấu vết trong {len(result['evidence'])} bản ghi. "
+                         "Mức nguy hiểm đã được cập nhật sau khi đánh giá lại.")
+    sync_alert(db, job, result)
+    job.result = result
+
+
+@app.patch("/api/v1/investigations/{identifier}/risk")
+def review_case_risk(identifier: str, request: CaseRiskReview):
+    with SessionLocal.begin() as db:
+        job = _job(db, identifier, lock=True)
+        if job.status != "completed":
+            raise HTTPException(409, "Investigation result is not ready")
+        result = copy.deepcopy(job.result)
+        previous = result["risk"]["severity"]
+        if request.severity is None:
+            result["risk"].pop("case_review", None)
+        else:
+            result["risk"]["case_review"] = request.model_dump()
+        update_reviewed_risk(db, job, result)
+        db.add(AuditEntry(id=str(uuid4()), investigation_id=identifier, action="case_risk_review",
+                          details={"previous": previous, **request.model_dump()}, created_at=utcnow()))
+        return result["risk"]
 
 
 @app.patch("/api/v1/investigations/{identifier}/findings/{finding_id}")
@@ -342,13 +438,7 @@ def review_finding(identifier: str, finding_id: str, request: ReviewUpdate):
         previous = {"severity": item["severity"]}
         if request.severity:
             item.update(severity=request.severity, severity_reason=f"Analyst review: {request.note}")
-            result["risk"]["severity"] = max((f["severity"] for f in result["findings"]), key=SEVERITY_ORDER.get)
-            job.severity = result["risk"]["severity"]
-            result["risk"]["reason"] = "Includes analyst severity review. See audit history."
-            result["summary"] = f"{len(result['findings'])} findings from {len(result['evidence'])} scoped records. Overall triage: {result['risk']['severity']}."
-            alert = db.scalar(select(Alert).where(Alert.investigation_id == identifier))
-            if alert:
-                alert.severity = result["risk"]["severity"]
+            update_reviewed_risk(db, job, result)
         if request.recommendation_id:
             recommendation = next((r for r in item["recommendations"] if r["id"] == request.recommendation_id), None)
             if recommendation is None:
@@ -360,11 +450,14 @@ def review_finding(identifier: str, finding_id: str, request: ReviewUpdate):
         if not request.severity and not request.recommendation_id:
             raise HTTPException(422, "Supply severity or recommendation_id")
         row = db.get(Finding, finding_id)
-        row.payload = item
+        if row is None:
+            db.add(Finding(id=finding_id, investigation_id=identifier, payload=item))
+        else:
+            row.payload = item
         job.result = result
         db.add(AuditEntry(id=str(uuid4()), investigation_id=identifier, action="finding_review",
                           details={"finding_id": finding_id, "previous": previous, **request.model_dump()}, created_at=utcnow()))
-        return item
+        return finding_for_display(item)
 
 
 @app.get("/api/v1/investigations/{identifier}/audit")
@@ -403,8 +496,8 @@ def metrics(window=Depends(time_range)):
             return {"samples": len(values), "p50_ms": values[math.ceil(len(values) * 0.5) - 1] if values else None,
                     "p95_ms": values[math.ceil(len(values) * 0.95) - 1] if values else None}
 
-        def counts(column, created_at):
-            return dict(db.execute(select(column, func.count()).where(*between(created_at, window)).group_by(column)).all())
+        def counts(column, created_at, *conditions):
+            return dict(db.execute(select(column, func.count()).where(*conditions, *between(created_at, window)).group_by(column)).all())
 
         def daily(created_at):
             day = func.date(created_at)
@@ -415,6 +508,8 @@ def metrics(window=Depends(time_range)):
                                       .select_from(Dataset).where(*between(Dataset.created_at, window))).one()
         return {"datasets": datasets, "events": events,
                 "investigations": counts(Investigation.status, Investigation.created_at),
+                "completed_severity": counts(Investigation.severity, Investigation.created_at,
+                                             Investigation.status == "completed", Investigation.severity.is_not(None)),
                 "alerts": counts(Alert.status, Alert.created_at), "severity": counts(Alert.severity, Alert.created_at),
                 "daily_investigations": daily(Investigation.created_at), "daily_alerts": daily(Alert.created_at),
                 "detection_to_alert": distribution(latency), "runtime": distribution(runtime),

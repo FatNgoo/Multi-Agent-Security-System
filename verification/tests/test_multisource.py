@@ -53,7 +53,7 @@ def test_combined_evidence_alert_review_and_report():
         investigation = result["investigation_id"]
         alerts = client.get("/api/v1/alerts").json()
         alert = next(a for a in alerts if a["investigation_id"] == investigation)
-        assert client.patch(f"/api/v1/alerts/{alert['alert_id']}", json={"status": "acknowledged", "note": "Lab review"}).status_code == 200
+        assert client.patch(f"/api/v1/alerts/{alert['alert_id']}", json={"status": "closed", "note": "Lab review"}).status_code == 200
         finding = result["findings"][0]
         review = client.patch(f"/api/v1/investigations/{investigation}/findings/{finding['id']}", json={
             "severity": "low", "note": "Approved lab simulation", "recommendation_id": finding["recommendations"][0]["id"],

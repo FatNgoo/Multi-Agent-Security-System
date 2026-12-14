@@ -38,6 +38,7 @@ def search_page(api):
         result = api(
             "POST",
             "/api/v1/knowledge/search",
+            timeout=65,  # The API allows up to 60 seconds, including a cold model load.
             json={
                 "query": query,
                 "mode": mode,

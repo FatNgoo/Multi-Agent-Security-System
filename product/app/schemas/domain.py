@@ -59,8 +59,10 @@ class ResponsePlan(BaseModel):
 
 
 class AlertUpdate(BaseModel):
-    status: Literal["new", "acknowledged", "investigating", "closed"]
-    note: str = Field(min_length=1, max_length=1000)
+    status: Literal["new", "closed"]
+    note: str = Field(default="", max_length=1000)
+    action_ids: list[str] = Field(default_factory=list, max_length=8)
+    history_version: int | None = Field(default=None, ge=0)
     actor: str = Field(default="local analyst", min_length=1, max_length=100)
 
 
@@ -70,3 +72,9 @@ class ReviewUpdate(BaseModel):
     recommendation_status: Literal["pending", "in_progress", "completed", "skipped"] | None = None
     note: str = Field(min_length=1, max_length=1000)
     actor: str = Field(default="local analyst", min_length=1, max_length=100)
+
+
+class CaseRiskReview(BaseModel):
+    severity: Severity | None
+    confidence: Confidence
+    note: str = Field(min_length=1, max_length=1000, pattern=r"\S")

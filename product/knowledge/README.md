@@ -17,6 +17,18 @@ BGE-M3 và multilingual-e5-small được lấy riêng theo commit, CPU inferenc
 
 Quy trình cập nhật, nhập một nguồn nội bộ và rollback ở [runbook](../../docs/RAG_RUNBOOK.md). Chi tiết membership và cách kiểm trích dẫn ở [kiến trúc](../../docs/RAG_ARCHITECTURE.md).
 
+## Chạy Hybrid với gói tri thức đi kèm
+
+Trong `product/.env`, đặt `COMPOSE_PROFILES=rag`, `RAG_MODE=hybrid` và `RAG_INSTALL_DENSE=1`. Giữ `RAG_ENABLED=true`. Từ thư mục gốc, chạy các lệnh sau cho lần cài đầu trên máy mới.
+
+```powershell
+docker compose -f product/compose.yaml up -d --build
+docker compose -f product/compose.yaml exec -T api python -m app.rag.cli model prepare --allow-network
+docker compose -f product/compose.yaml exec -T api python -m app.rag.cli ingest --mode hybrid --from-starter
+```
+
+Lệnh cuối kích hoạt snapshot Hybrid từ tài liệu trong gói. Với kho tự cập nhật, dùng nguồn đã đồng bộ của kho đó và bỏ `--from-starter`. Kiểm tra `/api/v1/knowledge/status` để thấy `lexical` và `dense` cùng báo `ready`. Các lần khởi động sau chỉ cần `docker compose -f product/compose.yaml up -d`. Nếu mất volume Qdrant, dùng `rebuild` thay cho `ingest` với cùng nguồn và model để tái tạo chỉ mục.
+
 ## Đóng gói lại sau khi cập nhật tri thức
 
 Trên máy quản trị đã sync nguồn và ingest bộ BM25 mới, chạy từ thư mục gốc repo:
