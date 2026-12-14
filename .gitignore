@@ -4,7 +4,6 @@ __pycache__/
 .ruff_cache/
 *.pyc
 
-# Local configuration and databases
 .env
 .env.*
 !.env.example
@@ -16,17 +15,7 @@ __pycache__/
 /product/knowledge-data/
 /product/model-cache/
 
-# Downloaded corpora, captures and generated verification outputs
-/testcase/
 /verification/artifacts/
 /verification/logs/archive/
 /verification/logs/captures/*
 !/verification/logs/captures/.gitkeep
-
-# Private working notes and local export
-/DESIGN-red-team.md
-/docs/PROJECT_BRIEF_FOR_GPT.md
-/docs/CODEX_RAG_UPGRADE_SPEC.md
-/docs/RAG_RUNBOOK.html
-
-/REPORT/
