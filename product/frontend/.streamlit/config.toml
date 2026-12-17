@@ -1,12 +1,12 @@
 [theme]
 base = "light"
-primaryColor = "#4e479e"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F1F2F8"
-textColor = "#20263d"
+primaryColor = "#007AFF"
+backgroundColor = "#F5F6F8"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1D1D1F"
 font = "sans serif"
-dataframeHeaderBackgroundColor = "#edeef6"
-dataframeBorderColor = "#dfe2ec"
+dataframeHeaderBackgroundColor = "#F1F3F7"
+dataframeBorderColor = "#E4E7ED"
 
 [server]
 headless = true

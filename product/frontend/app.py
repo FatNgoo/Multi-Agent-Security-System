@@ -60,7 +60,7 @@ WARNINGS = {
 }
 
 
-st.set_page_config(page_title="Phân tích log | Persistence & C2", page_icon="◈", layout="wide")
+st.set_page_config(page_title="Multi Agent System Security", page_icon="◈", layout="wide")
 st.markdown(f"<style>{Path(__file__).with_name('style.css').read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
 
 
@@ -585,18 +585,34 @@ def job_rows(jobs):
 
 def dashboard_cards(cards):
     for col, (label, count, note, tone, icon) in zip(st.columns(len(cards)), cards):
-        col.markdown(f'<div class="monitor-card {tone}"><span class="card-icon" aria-hidden="true">{icon}</span>'
+        col.markdown(f'<div class="monitor-card metrics-card {tone}"><span class="card-icon" aria-hidden="true">{icon}</span>'
                      f'<span>{esc(label)}</span><strong>{esc(count)}</strong><small>{esc(note)}</small></div>',
                      unsafe_allow_html=True)
 
 
-def count_bars(counts, labels, colors):
-    largest = max(counts.values(), default=0)
-    for key, count in counts.items():
-        color = colors.get(key, "#6763a9")
-        st.markdown(f'<div class="rank-label"><span>{esc(labels.get(key, key))}</span><b>{count:,}</b></div>'
-                    f'<div class="rank-track"><i style="width:{100 * count / max(largest, 1):.1f}%;background:{color}"></i></div>',
-                    unsafe_allow_html=True)
+def distribution_chart(counts, labels, colors, unit):
+    rows = [{"Nhãn": labels.get(key, key), "Số lượng": count}
+            for key, count in counts.items() if count]
+    total = sum(row["Số lượng"] for row in rows)
+    if not total:
+        st.info(f"Chưa có {unit} trong kỳ đã chọn.")
+        return
+    names = [row["Nhãn"] for row in rows]
+    chart = alt.Chart(pd.DataFrame(rows)).mark_arc(
+        innerRadius=62, outerRadius=92, stroke="white", strokeWidth=3
+    ).encode(
+        theta=alt.Theta("Số lượng:Q", stack=True),
+        color=alt.Color("Nhãn:N", scale=alt.Scale(
+            domain=names, range=[colors.get(key, "#8e8e93") for key, count in counts.items() if count]),
+            legend=alt.Legend(title=None, orient="bottom", direction="horizontal", columns=2, labelLimit=160)),
+        tooltip=["Nhãn:N", "Số lượng:Q"]
+    )
+    center = alt.Chart(pd.DataFrame([{"Tổng": f"{total:,}", "Đơn vị": unit}]))
+    chart = (chart +
+             center.mark_text(dy=-8, fontSize=28, fontWeight=700, color="#1d1d1f").encode(text="Tổng:N") +
+             center.mark_text(dy=15, fontSize=11, color="#687080").encode(text="Đơn vị:N")
+             ).properties(height=250).configure_view(stroke=None)
+    st.altair_chart(chart, width="stretch", theme=None)
 
 
 def open_metric_records(page, window, levels=()):
@@ -618,6 +634,7 @@ def open_metric_records(page, window, levels=()):
 
 
 def metrics_view():
+    st.caption("Theo dõi xu hướng điều tra và mức độ cảnh báo trong kỳ.")
     window = range_filter("metrics", "Kỳ thống kê theo thời điểm tạo")
     if window is None:
         return
@@ -633,35 +650,45 @@ def metrics_view():
         ("Hoàn thành", f"{done / total:.0%}" if total else "—", f"{done} trên {total} lượt", "teal", "✓"),
         ("Cảnh báo ưu tiên cao", priority, f'Cao hoặc Nghiêm trọng · trên {sum(alerts.values())} cảnh báo trong kỳ', "rose", "!"),
         ("Bản ghi đã nhập", f'{metrics["events"]:,}', f'{metrics["datasets"]:,} tệp trong kỳ', "blue", "▤")])
-    with st.container(border=True):
-        section("Số lượt phân tích và cảnh báo theo ngày", "Ngày tạo theo UTC")
+    with st.container(border=True, key="metrics_trend"):
+        section("Xu hướng theo ngày", "Lượt phân tích và cảnh báo được tạo theo UTC")
         series = {"Lượt phân tích": metrics["daily_investigations"], "Cảnh báo": metrics["daily_alerts"]}
         days = sorted(set().union(*(data.keys() for data in series.values())))
         if days:
             rows = [{"Ngày": day, "Loại": label, "Số lượng": data.get(day, 0)}
                     for day in days for label, data in series.items()]
-            chart = alt.Chart(pd.DataFrame(rows)).mark_bar(**({"size": 28} if len(days) < 5 else {})).encode(
-                x=alt.X("Ngày:O", axis=alt.Axis(labelOverlap=True, labelAngle=0 if len(days) < 6 else -35)),
-                y=alt.Y("Số lượng:Q", stack=None, axis=alt.Axis(tickMinStep=1)),
-                xOffset="Loại:N", color=alt.Color("Loại:N", scale=alt.Scale(domain=list(series), range=["#6555ad", "#c36b23"])),
-                tooltip=["Ngày", "Loại", "Số lượng"]).properties(height=235)
+            frame = pd.DataFrame(rows)
+            frame["Ngày"] = pd.to_datetime(frame["Ngày"])
+            base = alt.Chart(frame).encode(
+                x=alt.X("Ngày:T", title=None, axis=alt.Axis(format="%d/%m", tickCount=7, labelOverlap=True)),
+                y=alt.Y("Số lượng:Q", title="Số lượng", stack=None, axis=alt.Axis(tickMinStep=1)),
+                color=alt.Color("Loại:N", scale=alt.Scale(
+                    domain=list(series), range=["#007aff", "#ff9f0a"]),
+                    legend=alt.Legend(title=None, orient="bottom", direction="horizontal")),
+                tooltip=[alt.Tooltip("Ngày:T", format="%d/%m/%Y"), "Loại:N", "Số lượng:Q"]
+            )
+            chart = (base.mark_area(opacity=.1, interpolate="monotone") +
+                     base.mark_line(point=alt.OverlayMarkDef(filled=True, size=48), strokeWidth=2.5,
+                                    interpolate="monotone")).properties(height=280)
             st.altair_chart(chart_style(chart), width="stretch")
         else:
-            st.caption("Chưa có lượt phân tích hoặc cảnh báo trong kỳ.")
+            st.info("Chưa có lượt phân tích hoặc cảnh báo trong kỳ.")
     left, right = st.columns(2)
-    with left, st.container(border=True):
-        colors = {"critical": "#b53457", "high": "#cd6225", "medium": "#ac821a", "low": "#307a93",
-                  "informational": "#56718a", "unknown": "#76818c"}
+    with left, st.container(border=True, key="metrics_status"):
         section("Trạng thái các lượt phân tích")
-        count_bars(jobs, STATUS, {"completed": "#228573", "failed": "#b74a5b", "running": "#497aca"})
+        distribution_chart(jobs, STATUS, {
+            "completed": "#34c759", "failed": "#ff3b30", "running": "#007aff",
+            "queued": "#8e8e93", "cancelled": "#aeaeb2", "cancel_requested": "#ff9f0a",
+        }, "lượt")
         if jobs:
             st.button("Xem các lượt phân tích trong kỳ", icon=":material/arrow_forward:",
                       on_click=open_metric_records, args=("Phân tích", window))
         else:
             st.caption("Chưa có lượt phân tích trong kỳ.")
-    with right, st.container(border=True):
+    with right, st.container(border=True, key="metrics_severity"):
         section("Cảnh báo theo mức nguy hiểm")
-        count_bars({s: metrics["severity"][s] for s in SEVERITIES if s in metrics["severity"]}, LEVELS, colors)
+        known_severity = {level: metrics["severity"][level] for level in SEVERITIES if level in metrics["severity"]}
+        distribution_chart(known_severity, LEVELS, overview_ui.RISK_COLORS, "cảnh báo")
         if alerts:
             st.button("Xem các cảnh báo trong kỳ", icon=":material/arrow_forward:",
                       on_click=open_metric_records, args=("Cảnh báo", window))
@@ -670,14 +697,6 @@ def metrics_view():
                           args=("Cảnh báo", window, ("critical", "high")))
         else:
             st.caption("Chưa có cảnh báo trong kỳ.")
-    with st.container(border=True):
-        section("Thời gian xử lý", "Mẫu gồm tối đa 1.000 lượt hoàn thành gần nhất được tạo trong kỳ. P95 là mức mà 95% mẫu có thời gian bằng hoặc thấp hơn.")
-        rows = [{"Chỉ số": label, "Số mẫu": metrics[key]["samples"], "Trung vị": ms(metrics[key]["p50_ms"]),
-                 "P95": ms(metrics[key]["p95_ms"])}
-                for label, key in (("Chạy phân tích", "runtime"), ("Từ phát hiện đến tạo cảnh báo", "detection_to_alert"))]
-        st.dataframe(rows, hide_index=True, width="stretch")
-
-
 def repeat_job(job):
     new_investigation()
     scope = job["scope"]
@@ -1003,18 +1022,11 @@ def knowledge_page():
             empty("Chưa có kỹ thuật phù hợp", "Thử tìm bằng mã kỹ thuật hoặc tên hành vi.", "◇")
 
 
-def system_status():
-    with st.expander("Trạng thái hệ thống"):
-        health = api("GET", "/health", timeout=5)
-        if health:
-            st.json(health, expanded=1)
-
-
 @st.fragment(run_every="30s")
 def overview_page():
     if st.session_state.get("nav", "Tổng quan") != "Tổng quan":
         st.rerun()
-    overview_ui.render(api, navigate, open_job, open_metric_records, LEVELS)
+    overview_ui.render(api, navigate, open_metric_records, LEVELS)
 
 
 page = st.session_state.get("nav", "Tổng quan")
@@ -1022,7 +1034,7 @@ if page not in {name for group in NAV_GROUPS.values() for name, _ in group}:
     page = "Tổng quan"
 with st.sidebar:
     st.markdown('<div class="wordmark"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>'
-                '<strong>Sysmon &amp; Zeek</strong></div>', unsafe_allow_html=True)
+                '<strong>Multi Agent System Security</strong></div>', unsafe_allow_html=True)
     for group, links in NAV_GROUPS.items():
         st.caption(group)
         for name, icon in links:
@@ -1043,7 +1055,7 @@ elif page == "Phân tích":
             st.button("Phân tích mới", type="primary", icon=":material/add:", on_click=new_investigation)
     investigation_page()
 elif page == "Cảnh báo":
-    st.title("Bảng giám sát cảnh báo")
+    st.title("Cảnh báo")
     if selected_alert := st.session_state.get("selected_alert"):
         st.button("Danh sách cảnh báo", icon=":material/arrow_back:", on_click=navigate, args=("Cảnh báo",))
         items = api("GET", "/api/v1/alerts", params={"alert_id": selected_alert, "limit": 1})
@@ -1059,7 +1071,6 @@ elif page == "Kho log":
 elif page == "Thống kê":
     st.title("Thống kê vận hành")
     metrics_view()
-    system_status()
 elif page == "MITRE ATT&CK":
     st.title("Thư viện MITRE ATT&CK")
     knowledge_page()

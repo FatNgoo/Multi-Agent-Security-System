@@ -14,12 +14,12 @@ from time_ui import range_filter
 SOURCE_NAMES = {"sysmon": "Sysmon · Endpoint", "zeek_conn": "Zeek · Kết nối",
                 "zeek_dns": "Zeek · DNS", "zeek_http": "Zeek · HTTP", "windows_event": "Windows Event Log", "web_access": "Web access",
                 "zeek_other": "Zeek · Bổ trợ", "zeek_combined": "Zeek · Tệp tổng hợp"}
-SOURCE_COLORS = {"sysmon": "#207c86", "zeek_conn": "#4165b3", "zeek_dns": "#8055ae", "zeek_http": "#b57516",
-                 "windows_event": "#4a708d", "web_access": "#a74876", "zeek_other": "#787338", "zeek_combined": "#505060"}
+SOURCE_COLORS = {"sysmon": "#0ea5e9", "zeek_conn": "#6366f1", "zeek_dns": "#8b5cf6", "zeek_http": "#f59e0b",
+                 "windows_event": "#14b8a6", "web_access": "#ec4899", "zeek_other": "#84cc16", "zeek_combined": "#64748b"}
 EVENT_NAMES = {1: "Tạo tiến trình", 3: "Kết nối mạng", 11: "Tạo tệp", 12: "Tạo hoặc xóa khóa",
                13: "Ghi giá trị registry", 14: "Đổi tên registry", 22: "Truy vấn DNS"}
-RISK_COLORS = {"critical": "#ad3658", "high": "#cc632a", "medium": "#d6a23c", "low": "#2a8784",
-               "informational": "#577ca6", "unknown": "#adb5c4"}
+RISK_COLORS = {"critical": "#e11d48", "high": "#f97316", "medium": "#eab308", "low": "#10b981",
+               "informational": "#3b82f6", "unknown": "#94a3b8"}
 
 
 def kind(source, event_id):
@@ -35,24 +35,50 @@ def severity_chart(counts, labels, unit):
     if not total:
         st.info(f"Chưa có {unit} trong kỳ đã chọn.")
         return
-    rows = [{"Mức": labels[level], "Số lượng": counts.get(level, 0), "Tỷ lệ": counts.get(level, 0) / total, "order": i}
-            for i, level in enumerate(RISK_COLORS)]
-    sectors = alt.Chart(pd.DataFrame([row for row in rows if row["Số lượng"]])).mark_arc(
-        innerRadius=56, outerRadius=83, stroke="white", strokeWidth=2).encode(
-        theta=alt.Theta("Số lượng:Q", stack=True), order="order:Q",
-        color=alt.Color("Mức:N", legend=None, scale=alt.Scale(
-            domain=[labels[level] for level in RISK_COLORS], range=list(RISK_COLORS.values()))),
-        tooltip=["Mức:N", "Số lượng:Q", alt.Tooltip("Tỷ lệ:Q", format=".1%")])
-    center = alt.Chart(pd.DataFrame([{"total": f"{total:,}", "unit": unit}]))
-    number = center.mark_text(dy=-7, fontSize=34, fontWeight=700, color="#222945").encode(text="total:N")
-    caption = center.mark_text(dy=18, fontSize=12, color="#505f75").encode(text="unit:N")
-    plot, legend = st.columns([1, 1.1], vertical_alignment="center", gap="small")
-    with plot:
-        chart = (sectors + number + caption).properties(height=188).configure_view(stroke=None)
-        st.altair_chart(chart, width="stretch", theme=None)
-    items = [f'<li><i style="background:{RISK_COLORS[level]}"></i><span>{labels[level]}</span>'
-             f'<b>{counts.get(level, 0):,}</b></li>' for level in RISK_COLORS]
-    legend.markdown(f'<ul class="risk-legend">{"".join(items)}</ul>', unsafe_allow_html=True)
+    rows = [{"Mức": labels[level], "Số lượng": counts.get(level, 0)}
+            for level in RISK_COLORS]
+    order = [labels[level] for level in RISK_COLORS]
+    base = alt.Chart(pd.DataFrame(rows)).encode(
+        x=alt.X("Mức:N", sort=order, title=None, axis=alt.Axis(labelAngle=0, labelLimit=110)),
+        y=alt.Y("Số lượng:Q", title="Số lượng", axis=alt.Axis(tickMinStep=1)),
+        color=alt.Color("Mức:N", scale=alt.Scale(domain=order, range=list(RISK_COLORS.values())),
+                        legend=None),
+        tooltip=["Mức:N", "Số lượng:Q"]
+    )
+    bars = base.mark_bar(cornerRadiusTopLeft=7, cornerRadiusTopRight=7, size=34)
+    values = base.mark_text(dy=-9, fontSize=12, fontWeight=700, color="#344054").encode(
+        text=alt.Text("Số lượng:Q", format=","))
+    chart = (bars + values).properties(height=260).configure_view(stroke=None).configure_axis(
+        domain=False, ticks=False, gridColor="#e7edf5", labelColor="#526176",
+        titleColor="#526176", labelFontSize=12, titleFontSize=12, labelPadding=8)
+    st.altair_chart(chart, width="stretch", theme=None)
+    st.caption(f"{total:,} {unit} · rê lên cột để xem số lượng")
+
+
+def source_mix_chart(sources):
+    entries = sorted(((source, count) for source, count in sources.items() if count),
+                     key=lambda item: -item[1])
+    if not entries:
+        st.info("Chưa có bản ghi để phân bố theo nguồn.")
+        return
+    rows = [{"Nguồn": SOURCE_NAMES[source], "Số lượng": count} for source, count in entries]
+    names = [row["Nguồn"] for row in rows]
+    total = sum(row["Số lượng"] for row in rows)
+    chart = alt.Chart(pd.DataFrame(rows)).mark_arc(
+        innerRadius=48, outerRadius=76, stroke="white", strokeWidth=2
+    ).encode(
+        theta=alt.Theta("Số lượng:Q", stack=True),
+        color=alt.Color("Nguồn:N", scale=alt.Scale(
+            domain=names, range=[SOURCE_COLORS[source] for source, _ in entries]),
+            legend=alt.Legend(title=None, orient="bottom", direction="horizontal", columns=2, labelLimit=130)),
+        tooltip=["Nguồn:N", "Số lượng:Q"]
+    )
+    center = alt.Chart(pd.DataFrame([{"total": f"{total:,}", "caption": "bản ghi"}]))
+    chart = (chart +
+             center.mark_text(dy=-6, fontSize=22, fontWeight=700, color="#1d1d1f").encode(text="total:N") +
+             center.mark_text(dy=13, fontSize=10, color="#687080").encode(text="caption:N")
+             ).properties(height=220).configure_view(stroke=None)
+    st.altair_chart(chart, width="stretch", theme=None)
 
 
 def timeline(data):
@@ -117,38 +143,65 @@ def recent_events(data, api):
             st.json(event.get("raw", {}), expanded=1)
 
 
-def priority_cases(api, window, open_job, open_records, labels):
-    jobs = api("GET", "/api/v1/investigations", params={"limit": 5, "status": "completed", "sort": "severity", **window})
-    if jobs is None:
+def open_alert(alert_id):
+    st.session_state.selected_alert = alert_id
+    st.session_state.nav = "Cảnh báo"
+
+
+def recent_alerts(api, window, navigate, labels):
+    items = api("GET", "/api/v1/alerts", params={"limit": 4, "offset": 0, "scope": "issued", **window})
+    if items is None:
         return
-    if not jobs:
-        st.caption("Chưa có hồ sơ hoàn tất trong kỳ này.")
+    if not items:
+        st.info("Chưa có cảnh báo được phát trong kỳ đã chọn.")
         return
-    first, *rest = jobs
-    severity = first.get("severity") or "unknown"
-    st.markdown(f'<div class="focus-case"><div><span>{escape(first["case_code"])}</span>'
-                f'<b class="badge {escape(severity)}">{escape(labels.get(severity, severity))}</b></div>'
-                f'<strong>{escape(first["name"])}</strong>'
-                f'<small>Tạo lúc {datetime.fromisoformat(first["created_at"]):%d/%m/%Y · %H:%M} UTC</small></div>',
+    confidence_labels = {"high": "Cao", "medium": "Trung bình", "low": "Thấp"}
+    for item in items:
+        severity = item.get("severity") or "unknown"
+        confidence = confidence_labels.get(item.get("confidence"), "Chưa đánh giá")
+        status = "closed" if item.get("status") == "closed" else "new"
+        timestamp = datetime.fromisoformat(item["recorded_at"]).strftime("%d/%m · %H:%M UTC")
+        content, action = st.columns([5, 1], vertical_alignment="center")
+        content.markdown(
+            f'<div class="recent-alert {escape(severity)}"><div class="recent-alert-meta">'
+            f'<span class="badge {escape(severity)}">{escape(labels.get(severity, severity))}</span>'
+            f'<span class="handling-badge {status}">{"Đã xử lý" if status == "closed" else "Cần xử lý"}</span>'
+            f'<span class="recent-alert-time">{escape(timestamp)}</span></div>'
+            f'<strong>{escape(item["name"])}</strong>'
+            f'<small>{escape(item["case_code"])} · Độ tin cậy {escape(confidence)}</small></div>',
+            unsafe_allow_html=True)
+        action.button("Mở", key=f'dashboard_alert_{item["alert_id"]}',
+                      on_click=open_alert, args=(item["alert_id"],), width="stretch")
+    st.button("Xem tất cả cảnh báo", icon=":material/arrow_forward:",
+              on_click=navigate, args=("Cảnh báo",), width="stretch")
+
+
+def summary_cards(metrics):
+    jobs = metrics["investigations"]
+    alerts = metrics["alerts"]
+    priority = sum(metrics["severity"].get(level, 0) for level in ("critical", "high"))
+    active = sum(jobs.get(state, 0) for state in ("queued", "running"))
+    items = [
+        ("Bản ghi log", f'{metrics["events"]:,}', f'{metrics["datasets"]:,} tệp đã nhập', "blue", "▤"),
+        ("Hồ sơ điều tra", f'{sum(jobs.values()):,}', f'{jobs.get("completed", 0):,} hoàn tất · {active:,} đang xử lý', "violet", "◎"),
+        ("Cảnh báo", f'{sum(alerts.values()):,}', "Được tạo trong kỳ đã chọn", "amber", "!"),
+        ("Ưu tiên cao", f"{priority:,}", "Nghiêm trọng + Cao", "rose", "↑"),
+    ]
+    for col, (label, value, note, tone, icon) in zip(st.columns(4), items):
+        with col:
+            st.markdown(
+                f'<div class="overview-summary-card {tone}"><div class="overview-summary-heading">'
+                f'<span class="overview-summary-icon" aria-hidden="true">{icon}</span><span>{escape(label)}</span></div>'
+                f'<strong>{escape(value)}</strong><small>{escape(note)}</small></div>',
                 unsafe_allow_html=True)
-    with st.container(horizontal=True):
-        st.button("Mở hồ sơ", type="primary", on_click=open_job, args=(first["investigation_id"], "Phân tích"))
-        st.button("Danh sách trong kỳ", on_click=open_records, args=("Phân tích", window))
-    if rest:
-        with st.expander(f"Xem {len(rest)} hồ sơ tiếp theo"):
-            for job in rest:
-                st.button(f'{job["case_code"]} · {labels.get(job.get("severity"), "Chưa xác định")} · {job["name"]}',
-                          key=f'open_recent_{job["investigation_id"]}', on_click=open_job,
-                          args=(job["investigation_id"], "Phân tích"), width="stretch")
 
 
-def render(api, navigate, open_job, open_records, labels):
-    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-        st.title("Dashboard giám sát", width="content")
-        with st.container(horizontal=True, width="content"):
-            with st.popover("Kỳ giám sát", icon=":material/date_range:"):
-                window = range_filter("dashboard", "Thời điểm tạo hồ sơ và cảnh báo (UTC)")
-            st.button("Nhập log", icon=":material/upload_file:", on_click=navigate, args=("Nhập log",))
+def render(api, navigate, open_records, labels):
+    st.title("Tổng quan")
+    with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
+        with st.popover("Kỳ giám sát", icon=":material/date_range:"):
+            window = range_filter("dashboard", "Thời điểm tạo hồ sơ và cảnh báo (UTC)")
+        st.button("Nhập log", icon=":material/upload_file:", on_click=navigate, args=("Nhập log",))
     if window is not None:
         period = st.session_state.dashboard_period
         if window:
@@ -156,6 +209,8 @@ def render(api, navigate, open_job, open_records, labels):
             period += f" · {start:%d/%m/%Y %H:%M:%S} – {end:%d/%m/%Y %H:%M:%S} UTC"
         st.caption(f"Kỳ tạo hồ sơ và cảnh báo · {period}")
         metrics = api("GET", "/api/v1/metrics", params=window)
+        if metrics is not None:
+            summary_cards(metrics)
         mix, queue = st.columns([1.16, 1], gap="medium")
         with mix, st.container(border=True, key="dashboard_mix"):
             st.subheader("Phân bố mức nguy hiểm")
@@ -169,9 +224,9 @@ def render(api, navigate, open_job, open_records, labels):
                         open_records("Cảnh báo", window)
                         st.session_state.alert_scope = "issued"
                         st.rerun()
-        with queue, st.container(border=True, key="dashboard_priority"):
-            st.subheader("Hồ sơ có mức nguy hiểm cao nhất")
-            priority_cases(api, window, open_job, open_records, labels)
+        with queue, st.container(border=True, key="dashboard_recent_alerts"):
+            st.subheader("Cảnh báo gần đây")
+            recent_alerts(api, window, navigate, labels)
 
     with st.container(border=True, key="dashboard_signals"):
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
@@ -185,11 +240,14 @@ def render(api, navigate, open_job, open_records, labels):
             start, end = (datetime.fromisoformat(data[k]) for k in ("start", "end"))
             scope = SOURCE_NAMES.get(source, "Tất cả nguồn")
             st.caption(f'{sum(data["sources"].values()):,} bản ghi · {scope} · {start:%d/%m/%Y %H:%M:%S} – {end:%d/%m/%Y %H:%M:%S} UTC')
-            volume, frequent = st.columns([1.45, 1], gap="large")
+            volume, sources = st.columns([1.35, 1], gap="large")
             with volume:
                 st.markdown("**Số bản ghi theo thời gian**")
                 timeline(data)
-            with frequent:
+            with sources:
+                st.markdown("**Phân bố nguồn log**")
+                source_mix_chart(data["sources"])
+            with st.container(border=True, key="dashboard_event_types"):
                 st.markdown("**Loại sự kiện xuất hiện nhiều nhất**")
                 ranking(data["types"])
             with st.expander("Đối chiếu bản ghi gần nhất"):
