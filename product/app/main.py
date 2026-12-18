@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from typing import Literal
 from uuid import uuid4
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Response, UploadFile
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, JSONResponse
 from pydantic import AwareDatetime
 from sqlalchemy import String, cast, select, func, text, insert, or_, case
 from app.config import settings
@@ -17,7 +17,7 @@ from app.db.models import Dataset, Event, event_source, Investigation, Finding, 
 from app.schemas.investigation import CaseRename, InvestigationRequest, InvestigationResponse
 from app.schemas.domain import AlertUpdate, CaseRiskReview, ReviewUpdate
 from app.services.alerts import handling_options, sync_alert
-from app.services.investigations import create_job, run_claimed_job, JobWorker
+from app.services.investigations import create_job, wait_for_job, JobWorker, SUCCESS
 from app.services.finding_text import finding_for_display
 from app.services.reports import markdown_report
 from app.services.overview import overview
@@ -175,9 +175,9 @@ def evidence(evidence_id: str):
         return serialize_event(*row)
 
 
-def _create(request, owner=None):
+def _create(request):
     try:
-        return create_job(request, owner)
+        return create_job(request)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except OverflowError as exc:
@@ -203,7 +203,7 @@ def case_identity(job):
 def named_result(job):
     if not job.result:
         return None
-    result = {**job.result, **case_identity(job)}
+    result = {**job.result, **case_identity(job), "status": job.status}
     if "findings" in result:
         result["findings"] = [finding_for_display(item) for item in result["findings"]]
     return result
@@ -211,12 +211,12 @@ def named_result(job):
 
 @app.post("/api/v1/investigate", response_model=InvestigationResponse)
 def investigate(request: InvestigationRequest):
-    owner = str(uuid4())
-    identifier = _create(request, owner)
-    run_claimed_job(identifier, owner)
+    identifier = _create(request)
+    if wait_for_job(identifier) == "pending":
+        return JSONResponse(status_code=202, content={"investigation_id": identifier, "status": "pending"})
     with SessionLocal() as db:
         job = _job(db, identifier)
-        if job.status != "completed":
+        if job.status not in SUCCESS:
             raise HTTPException(504 if job.status == "timed_out" else 502,
                                 {"investigation_id": identifier, "status": job.status, "error": job.error})
         return named_result(job)
@@ -270,7 +270,8 @@ def job_status(identifier: str):
         job = _job(db, identifier)
         return {**case_identity(job), "scope": job.request, "investigation_id": job.id, "status": job.status, "progress": job.progress,
                 "created_at": iso(job.created_at), "started_at": iso(job.started_at), "finished_at": iso(job.finished_at),
-                "error": job.error, "config": job.config_snapshot, "result": named_result(job)}
+                "error": job.error, "config": job.config_snapshot, "result": named_result(job),
+                "attempt_count": job.attempt_count, "next_retry_at": iso(job.next_retry_at)}
 
 
 @app.post("/api/v1/investigations/{identifier}/cancel")
@@ -279,6 +280,9 @@ def cancel(identifier: str):
         job = _job(db, identifier, lock=True)
         if job.status in {"queued", "running"}:
             job.status, job.progress, job.finished_at, job.lease_until = "cancelled", "cancelled", utcnow(), None
+            if job.result:
+                job.result = {**job.result, "status": "cancelled",
+                              "publication": {"detection": "complete", "enrichment": "interrupted"}}
         return {"investigation_id": identifier, "status": job.status}
 
 
@@ -286,7 +290,7 @@ def cancel(identifier: str):
 def export_report(identifier: str, format: Literal["json", "markdown"] = "json"):
     with SessionLocal() as db:
         job = _job(db, identifier)
-        if job.status != "completed":
+        if not job.result:
             raise HTTPException(409, "Investigation result is not ready")
         if format == "markdown":
             return PlainTextResponse(markdown_report(named_result(job)), media_type="text/markdown",
@@ -308,7 +312,7 @@ def alert_entries(level: list[str] | None = Query(None), confidence: list[str] |
     ).select_from(Investigation).join(Alert, Alert.investigation_id == Investigation.id, isouter=scope != "issued")
     filters = between(recorded_at, window)
     if scope != "issued":
-        tracking_case = ((Investigation.status == "completed") & Investigation.severity.in_(["informational", "unknown"])
+        tracking_case = ((Investigation.status.in_(SUCCESS)) & Investigation.severity.in_(["informational", "unknown"])
                          & Alert.id.is_(None))
         filters.append(tracking_case if scope == "unalerted" else or_(Alert.id.is_not(None), tracking_case))
     if level:
@@ -411,7 +415,7 @@ def update_reviewed_risk(db, job, result):
 def review_case_risk(identifier: str, request: CaseRiskReview):
     with SessionLocal.begin() as db:
         job = _job(db, identifier, lock=True)
-        if job.status != "completed":
+        if job.status not in SUCCESS:
             raise HTTPException(409, "Investigation result is not ready")
         result = copy.deepcopy(job.result)
         previous = result["risk"]["severity"]
@@ -429,7 +433,7 @@ def review_case_risk(identifier: str, request: CaseRiskReview):
 def review_finding(identifier: str, finding_id: str, request: ReviewUpdate):
     with SessionLocal.begin() as db:
         job = _job(db, identifier, lock=True)
-        if job.status != "completed":
+        if job.status not in SUCCESS:
             raise HTTPException(409, "Investigation result is not ready")
         result = copy.deepcopy(job.result)
         item = next((f for f in result["findings"] if f["id"] == finding_id), None)
@@ -486,7 +490,7 @@ def metrics(window=Depends(time_range)):
         # Read scalar columns. PostgreSQL JSON traversal can fail on raw evidence containing NUL.
         timings = db.execute(select(Investigation.started_at, Investigation.finished_at, Alert.detection_to_alert_ms)
                              .outerjoin(Alert, Alert.investigation_id == Investigation.id)
-                             .where(Investigation.status == "completed", *between(Investigation.created_at, window))
+                             .where(Investigation.status.in_(SUCCESS), *between(Investigation.created_at, window))
                              .order_by(Investigation.finished_at.desc(), Investigation.id).limit(1000)).all()
         latency = sorted(round(ms, 3) for _, _, ms in timings if ms is not None)
         runtime = sorted(round((end - start).total_seconds() * 1000, 3) for start, end, _ in timings
@@ -509,7 +513,7 @@ def metrics(window=Depends(time_range)):
         return {"datasets": datasets, "events": events,
                 "investigations": counts(Investigation.status, Investigation.created_at),
                 "completed_severity": counts(Investigation.severity, Investigation.created_at,
-                                             Investigation.status == "completed", Investigation.severity.is_not(None)),
+                                             Investigation.status.in_(SUCCESS), Investigation.severity.is_not(None)),
                 "alerts": counts(Alert.status, Alert.created_at), "severity": counts(Alert.severity, Alert.created_at),
                 "daily_investigations": daily(Investigation.created_at), "daily_alerts": daily(Alert.created_at),
                 "detection_to_alert": distribution(latency), "runtime": distribution(runtime),

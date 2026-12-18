@@ -1,4 +1,4 @@
-/* Workspace */
+cha/* Workspace */
 :root, [data-testid="stApp"] {
   --ink: #1d1d1f;
   --muted: #687080;
@@ -228,6 +228,26 @@ hr { border-color: var(--line) !important; }
 .severity-group { display: flex; justify-content: space-between; align-items: center; padding: .75rem 1rem;
   border: 1px solid var(--edge); border-left: 4px solid var(--tone); border-radius: 12px; }
 .severity-group strong { font-size: 1.3rem; }
+
+/* Keep each severity group's paging controls together in a quiet footer. */
+[class*="st-key-pager_alerts_page_"] {
+  border-top: 1px solid var(--line); padding-top: .8rem; margin-top: .25rem;
+  gap: .6rem; flex-wrap: wrap;
+}
+[class*="st-key-pager_alerts_page_"] > [data-testid="stHorizontalBlock"] { gap: .35rem; }
+[class*="st-key-pager_alerts_page_"] .stButton button {
+  min-height: 34px; min-width: 34px; padding: .25rem .6rem; border-radius: 8px;
+  box-shadow: none; font-size: .85rem;
+}
+[class*="st-key-pager_alerts_page_"] .stButton button:disabled { opacity: .4; }
+.pagination-summary { color: var(--muted); font-size: .82rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.st-key-investigation_input_logs { padding: 1rem 1.2rem; background: var(--surface); border-radius: 14px; }
+.st-key-investigation_input_logs .section-title { margin-top: 0; }
+@media (max-width: 700px) {
+  [class*="st-key-pager_alerts_page_"] > [data-testid="stElementContainer"],
+  [class*="st-key-pager_alerts_page_"] > [data-testid="stHorizontalBlock"] { flex-basis: 100%; }
+  .st-key-investigation_input_logs { padding: .8rem; }
+}
 
 /* Monitoring overview */
 .st-key-dashboard_mix, .st-key-dashboard_recent_alerts, .st-key-dashboard_signals, .st-key-dashboard_event_types {

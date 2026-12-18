@@ -52,7 +52,7 @@ services:
       timeout: 3s
       retries: 10
     restart: unless-stopped
-  api:
+  api: &investigation-service
     build:
       context: .
       args:
@@ -62,8 +62,9 @@ services:
     env_file:
       - path: .env
         required: false
-    environment:
+    environment: &investigation-environment
       DEPLOYMENT_ENVIRONMENT: product
+      WORKER_ENABLED: "false"
       RAG_ENABLED: ${RAG_ENABLED:-true}
       RAG_MODE: ${RAG_MODE:-bm25}
       RAG_SEED_ON_STARTUP: "true"
@@ -85,6 +86,28 @@ services:
         condition: service_healthy
         required: false
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+  worker:
+    <<: *investigation-service
+    ports: []
+    command: ["python", "-m", "app.worker"]
+    environment:
+      <<: *investigation-environment
+      WORKER_ENABLED: "true"
+      RAG_SEED_ON_STARTUP: "false"
+    depends_on:
+      api:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    stop_grace_period: 30s
   frontend:
     build:
       context: .

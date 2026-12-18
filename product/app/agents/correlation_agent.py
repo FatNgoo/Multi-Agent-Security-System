@@ -10,7 +10,7 @@ def run_correlation_agent(state: InvestigationState) -> dict:
     tools.progress("correlation")
     relationships = correlate(tools.events(), state["findings"], tools.request, tools.checkpoint)
     assessments = list(state["assessments"])
-    if tools.request.strategy == "multi_agent" and relationships:
+    if not getattr(tools, "deferred_ai", False) and tools.request.strategy == "multi_agent" and relationships:
         assessments.append(interpret(
             "correlation", tools, state["mode"],
             {

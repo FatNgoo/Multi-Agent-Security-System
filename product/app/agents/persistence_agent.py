@@ -14,6 +14,8 @@ def investigate_persistence(state: InvestigationState) -> dict:
     findings = persistence_findings(events)
     context = {"findings": findings}
     assessments = []
+    if getattr(tools, "deferred_ai", False):
+        return {"findings": findings, "assessments": [], "process_tree": process_tree}
     if tools.request.strategy == "single_agent" and "c2" not in state["plan"]:
         assessments = [interpret("single_agent", tools, state["mode"], context)]
     elif tools.request.strategy == "multi_agent" and any(event["source"] == "sysmon" for event in events):

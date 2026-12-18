@@ -3,6 +3,7 @@ import html
 import ipaddress
 import json
 import os
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,7 +25,7 @@ LEVELS = dict(zip(SEVERITIES, ["Nghiêm trọng", "Cao", "Trung bình", "Thấp"
 HANDLING = {"new": "Chưa Xử Lý", "closed": "Đã Xử Lý"}
 STATUS = {"queued": "Đang chờ", "running": "Đang điều tra", "completed": "Hoàn thành", "failed": "Thất bại",
           "cancelled": "Đã hủy", "cancel_requested": "Đang hủy", "pending": "Chưa thực hiện", "in_progress": "Đang thực hiện", "skipped": "Bỏ qua"}
-STATUS.update({"timed_out": "Hết thời gian", "unavailable": "Chưa hoàn tất", "llm_budget_exhausted": "Hết ngân sách AI",
+STATUS.update({"completed_with_warnings": "Hoàn tất, có giới hạn", "timed_out": "Hết thời gian", "unavailable": "Chưa hoàn tất", "llm_budget_exhausted": "Hết ngân sách AI",
                "iteration_limit": "Chưa đủ lượt xử lý", "insufficient_evidence": "Chưa đủ bằng chứng"})
 CONFIDENCE = {"high": "Cao", "medium": "Trung bình", "low": "Thấp"}
 FINDING_CLASSIFICATIONS = {"observed": "Đã ghi nhận trong log", "hypothesis": "Giả thuyết cần xác minh",
@@ -171,9 +172,30 @@ def chart_style(chart):
     ).configure_legend(labelColor="#344967", titleColor="#344967", orient="bottom", title=None)
 
 
-def pagination(key, has_more):
+def pagination(key, has_more, *, total=None, page_size=5):
     page_number = st.session_state.get(key, 0)
     if not page_number and not has_more:
+        return
+    if total is not None:
+        pages = max(1, (total + page_size - 1) // page_size)
+        with st.container(key=f"pager_{key}", horizontal=True, vertical_alignment="center"):
+            st.markdown(f'<span class="pagination-summary">{page_number * page_size + 1}–'
+                        f'{min((page_number + 1) * page_size, total)} / {total:,} kết quả · Trang {page_number + 1}/{pages}</span>',
+                        unsafe_allow_html=True)
+            with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
+                if st.button("Trước", icon=":material/chevron_left:", key=f"{key}_prev", disabled=page_number == 0):
+                    st.session_state[key] = page_number - 1
+                    st.rerun()
+                start = max(0, min(page_number - 1, pages - 3))
+                for number in range(start, min(start + 3, pages)):
+                    if st.button(str(number + 1), key=f"{key}_goto_{number}",
+                                 type="primary" if number == page_number else "secondary",
+                                 help=f"Trang {number + 1} / {pages}"):
+                        st.session_state[key] = number
+                        st.rerun()
+                if st.button("Sau", icon=":material/chevron_right:", key=f"{key}_next", disabled=not has_more):
+                    st.session_state[key] = page_number + 1
+                    st.rerun()
         return
     left, middle, right = st.columns([1, 4, 1])
     if left.button("← Trước", key=f"{key}_prev", disabled=page_number == 0, width="stretch"):
@@ -183,6 +205,46 @@ def pagination(key, has_more):
     if right.button("Sau →", key=f"{key}_next", disabled=not has_more, width="stretch"):
         st.session_state[key] = page_number + 1
         st.rerun()
+
+
+def input_logs_view(scope, result=None):
+    identifiers = list(dict.fromkeys(scope.get("dataset_ids") or
+                                    ([scope["dataset_id"]] if scope.get("dataset_id") else [])))
+    if not identifiers:
+        return []
+    datasets = api("GET", "/api/v1/datasets", params={"ids": identifiers})
+    by_id = {item["dataset_id"]: item for item in datasets or []}
+    counts = Counter(event.get("dataset_id") for event in (result or {}).get("evidence", []))
+    with st.container(border=True, key="investigation_input_logs"):
+        section("Log đầu vào", f"{len(identifiers)} tệp được chọn cho lượt phân tích này")
+        st.caption(f"Phạm vi: {stamp(scope.get('start_time'))} → {stamp(scope.get('end_time'))}")
+        targets = []
+        if scope.get("host"):
+            targets.append(f"Host: {scope['host']}")
+        if scope.get("ip"):
+            targets.append(f"IP: {scope['ip']}")
+        st.caption(" · ".join(targets) if targets else "Áp dụng cho tất cả host và IP trong các tệp đã chọn.")
+        rows = []
+        for identifier in identifiers:
+            item = by_id.get(identifier, {})
+            sources = (item.get("metadata") or {}).get("source_counts") or {item.get("source"): 0}
+            sources = [SOURCE_NAMES.get(source, source) for source in sources if source]
+            rows.append({"Tệp log": item.get("filename") or identifier,
+                         "Nguồn log": ", ".join(sources) or "Chưa có thông tin",
+                         "Tổng bản ghi trong tệp": item.get("total_records"),
+                         "Bản ghi đã dùng": counts[identifier] if result is not None else None,
+                         "Dataset ID": identifier})
+        st.dataframe(rows, hide_index=True, width="stretch", row_height=42,
+                     height=38 + 42 * min(len(rows), 5),
+                     column_config={"Tệp log": st.column_config.TextColumn(width="large"),
+                                    "Bản ghi đã dùng": st.column_config.NumberColumn(format="%d"),
+                                    "Tổng bản ghi trong tệp": st.column_config.NumberColumn(format="%d")})
+        if result is None:
+            st.caption("Số bản ghi đã dùng sẽ hiển thị khi có kết quả phân tích.")
+        else:
+            st.caption("Bản ghi đã dùng là dữ liệu trong kết quả sau khi lọc thời gian, host/IP và giới hạn xử lý. "
+                       "Tệp có 0 bản ghi không đóng góp dữ liệu vào kết quả này.")
+    return datasets or []
 
 
 @st.fragment(run_every=None if st.session_state.get("terminal_job") else "2s")
@@ -212,10 +274,22 @@ def job_panel():
     previous = st.session_state.get("job_status")
     state = job["status"]
     st.session_state.job_status = state
+    if job.get("result"):
+        st.session_state.last_result = job["result"]
+        revision = (identifier, state, job.get("progress"),
+                    len(job["result"].get("assessments", [])),
+                    (job["result"].get("timings") or {}).get("llm_calls", 0))
+        if st.session_state.get("publication_revision") != revision:
+            st.session_state.publication_revision = revision
+            st.rerun()
+    if not job.get("result"):
+        input_logs_view(job.get("scope", {}))
     if state in {"queued", "running", "cancel_requested"}:
         with st.container(border=True):
             st.markdown(f"**◌ {STATUS.get(state, state)}** · {job.get('progress', '')}")
             st.caption(f"Bắt đầu lúc {stamp(job.get('created_at'))}")
+            if job.get("attempt_count", 0) > 1:
+                st.caption(f"Lần thực thi {job['attempt_count']} · tiếp tục sau gián đoạn của worker.")
             if st.button("Hủy điều tra", key="cancel_active", disabled=state == "cancel_requested"):
                 api("POST", f"/api/v1/investigations/{identifier}/cancel")
                 st.rerun()
@@ -286,7 +360,7 @@ def findings_view(result):
         with st.form(f"review_{item['id']}"):
             severity = st.selectbox("Mức nguy hiểm sau đánh giá", SEVERITIES, index=SEVERITIES.index(item["severity"]), format_func=LEVELS.get)
             note = st.text_area("Lý do điều chỉnh", placeholder="Ghi rõ ngữ cảnh và bằng chứng hỗ trợ…", max_chars=1000)
-            if st.form_submit_button("Lưu đánh giá", type="primary"):
+            if st.form_submit_button("Lưu đánh giá", type="primary", disabled=result.get("status") in {"queued", "running"}):
                 if not note.strip():
                     st.warning("Nhập lý do để lưu đánh giá và nhật ký thay đổi.")
                 elif api("PATCH", f"/api/v1/investigations/{result['investigation_id']}/findings/{item['id']}", json={"severity": severity, "note": note.strip()}):
@@ -295,6 +369,23 @@ def findings_view(result):
                     refresh_result(result["investigation_id"])
                     st.session_state.notice = f"Đã lưu mức {LEVELS[severity]} cho dấu vết #{selected + 1}."
                     st.rerun()
+
+
+def hypotheses_view(result):
+    proposals = result.get("hypotheses", [])
+    if not proposals:
+        return
+    st.subheader("Giả thuyết AI cần đánh giá")
+    st.caption("Các đề xuất này được theo dõi riêng và chưa tự làm tăng mức rủi ro hay phát cảnh báo.")
+    for index, proposal in enumerate(proposals, 1):
+        supported = proposal.get("status") == "supported_observation"
+        label = "Khớp quan sát trong log" if supported else "Chưa đủ bằng chứng kiểm chứng"
+        with st.expander(f"{index}. {proposal['statement']}"):
+            st.write(label)
+            st.write("Giải thích lành tính:", proposal["benign_explanation"])
+            st.write("Cần thu thập thêm:", proposal["next_evidence"])
+            st.caption("Bằng chứng: " + ", ".join(proposal["evidence_ids"]))
+            st.caption("Khớp quan sát không đồng nghĩa xác nhận hành vi độc hại.")
 
 
 def recommendations_view(result):
@@ -390,12 +481,19 @@ def relationships_view(result):
         st.caption(f"Giới hạn: {line}")
 
 
-def evidence_view(result):
+def evidence_view(result, datasets=None):
     left, right = st.columns([2, 1])
     search = left.text_input("Tìm bằng chứng", placeholder="Tên tiến trình, IP, registry, evidence ID…", key="evidence_search")
     sources = right.multiselect("Nguồn log", sorted({e["source"] for e in result.get("evidence", [])}),
                                 format_func=SOURCE_NAMES.get, key="evidence_sources", placeholder="Tất cả nguồn")
-    events = [e for e in result.get("evidence", []) if (not sources or e["source"] in sources) and search.casefold() in json.dumps(e, ensure_ascii=False).casefold()]
+    filenames = {d["dataset_id"]: d["filename"] for d in datasets or []}
+    dataset_ids = list(dict.fromkeys(result.get("dataset_ids") or [e.get("dataset_id") for e in result.get("evidence", [])]))
+    files = st.multiselect("Tệp log", [identifier for identifier in dataset_ids if identifier],
+                           format_func=lambda identifier: f"{filenames.get(identifier, identifier)} · {identifier[:8]}",
+                           key=f'evidence_files_{result["investigation_id"]}', placeholder="Tất cả tệp trong phân tích")
+    events = [e for e in result.get("evidence", []) if (not sources or e["source"] in sources)
+              and (not files or e.get("dataset_id") in files)
+              and search.casefold() in json.dumps(e, ensure_ascii=False).casefold()]
     with st.popover("Lọc thời gian bảng bằng chứng", icon=":material/tune:"):
         if st.checkbox("Giới hạn thời gian sự kiện", key=f'evidence_range_{result["investigation_id"]}'):
             window = bounds_inputs(f'evidence_{result["investigation_id"]}', parsed(result["scope"]["start_time"]),
@@ -408,6 +506,7 @@ def evidence_view(result):
     if event:
         with st.container(border=True):
             section("Bản ghi đã chọn")
+            st.write("Tệp log:", filenames.get(event.get("dataset_id"), event.get("dataset_id") or "Chưa có thông tin"))
             st.caption(f'{event["evidence_id"]} · Dataset {event.get("dataset_id")} · Dòng {event.get("record_index")}')
             version = st.segmented_control("Dạng bản ghi", ["Chuẩn hóa", "Log gốc"], default="Chuẩn hóa", required=True)
             st.json(event.get("normalized" if version == "Chuẩn hóa" else "raw", {}), expanded=1)
@@ -441,6 +540,8 @@ def evidence_view(result):
 def activity_view(result):
     timings = result.get("timings", {})
     tokens = timings.get("tokens", {})
+    if timings.get("unreported_token_reservation", 0):
+        st.caption(f"Đang dự phòng {timings['unreported_token_reservation']:,} token cho request chưa có usage xác nhận. Phần này không cộng vào số token đã đo.")
     kpis([("Thời gian điều tra", ms(timings.get("total_ms")), "Tổng thời gian xử lý", ""),
           ("Lượt gọi mô hình", timings.get("llm_calls", 0), f"Chế độ {result.get('mode')}", ""),
           ("Tokens", f"{sum(v for v in tokens.values() if isinstance(v, (int, float))):,}", "Prompt + completion", "")])
@@ -497,8 +598,23 @@ def results_view(result):
     if not result:
         return
     scope = result.get("scope", {})
+    datasets = input_logs_view(scope, result)
     severity = result.get("risk", {}).get("severity", "unknown")
     evidence = result.get("evidence", [])
+    publication = result.get("publication", {})
+    if publication.get("enrichment") == "pending":
+        st.info("Đã lưu kết quả phát hiện sơ bộ. AI đang bổ sung nhận định và biện pháp; cảnh báo đủ điều kiện đã được phát.")
+    elif publication.get("enrichment") in {"incomplete", "interrupted"}:
+        st.warning("Phần AI chưa hoàn tất. Findings và bằng chứng đã lưu vẫn có thể xem; hãy đọc các giới hạn bên dưới.")
+    coverage = result.get("coverage") or {}
+    if "scanned_records" in coverage:
+        st.caption(f"Đã quét {coverage['scanned_records']:,}/{coverage.get('matching_records', 0):,} bản ghi trong phạm vi.")
+    verification = result.get("verification") or {}
+    if verification.get("status") == "checks_passed":
+        st.caption("Đã kiểm tra tham chiếu và điều kiện luật. Ý nghĩa tấn công và mức tác động vẫn cần chuyên viên xác nhận.")
+    ai_coverage = coverage.get("ai", {})
+    for role, viewed in ai_coverage.items():
+        st.caption(f"AI {role}: đã nhận tham chiếu tới {viewed['seen_records']:,}/{viewed['scanned_records']:,} bản ghi; không đồng nghĩa đã đọc toàn bộ log.")
     sources = {e["source"] for e in evidence}
     host = scope.get("host") or scope.get("ip") or f"{len(result.get('dataset_ids') or [result.get('dataset_id')])} tệp log"
     risk = result.get("risk", {})
@@ -532,7 +648,7 @@ def results_view(result):
             confidence = st.selectbox("Độ tin cậy của đánh giá", list(CONFIDENCE), format_func=CONFIDENCE.get,
                                       index=list(CONFIDENCE).index((review or {}).get("confidence", "medium")))
             reason = st.text_area("Căn cứ đánh giá mức chung", max_chars=1000)
-            if st.form_submit_button("Lưu mức của cuộc điều tra", type="primary"):
+            if st.form_submit_button("Lưu mức của cuộc điều tra", type="primary", disabled=result.get("status") in {"queued", "running"}):
                 if not reason.strip():
                     st.warning("Nhập căn cứ đánh giá để lưu vào nhật ký.")
                 elif api("PATCH", f"/api/v1/investigations/{result['investigation_id']}/risk",
@@ -560,8 +676,9 @@ def results_view(result):
         if missing:
             st.caption("Thiếu dữ liệu · " + " · ".join(missing))
         findings_view(result)
+        hypotheses_view(result)
     with tabs[1]:
-        evidence_view(result)
+        evidence_view(result, datasets)
         with st.expander("Diễn biến theo thời gian"):
             timeline_view(result)
         with st.expander("Liên kết Sysmon và Zeek"):
@@ -643,7 +760,7 @@ def metrics_view():
         return
     jobs, alerts = metrics["investigations"], metrics["alerts"]
     total = sum(jobs.values())
-    done = jobs.get("completed", 0)
+    done = jobs.get("completed", 0) + jobs.get("completed_with_warnings", 0)
     priority = sum(metrics["severity"].get(level, 0) for level in ("critical", "high"))
     dashboard_cards([
         ("Lượt phân tích", total, f'{sum(jobs.get(s, 0) for s in ("queued", "running"))} đang chờ hoặc chạy', "violet", "◎"),
@@ -961,7 +1078,7 @@ def alerts_page():
                         if st.button("Xem chi tiết", key=f"inspect_{row['alert_id']}"):
                             st.session_state.selected_alert = row["alert_id"]
                             st.rerun()
-            pagination(key, (page + 1) * 5 < total)
+            pagination(key, (page + 1) * 5 < total, total=total)
 
 
 def filter_signature(key, window):
@@ -979,7 +1096,7 @@ def history_page():
     with st.container(border=True, key="case_filters"):
         a, b, c = st.columns([1.6, 1, 1])
         query = a.text_input("Tìm cuộc điều tra", placeholder="Tên, mã DT, tệp chính, host hoặc IP", max_chars=255)
-        state = b.selectbox("Trạng thái điều tra", ["all", "queued", "running", "completed", "failed", "timed_out", "cancelled"],
+        state = b.selectbox("Trạng thái điều tra", ["all", "queued", "running", "completed", "completed_with_warnings", "failed", "timed_out", "cancelled"],
                             format_func=lambda s: STATUS.get(s, "Tất cả trạng thái"))
         window = range_filter("cases", "Thời gian tạo điều tra", control=c)
     if window is None:

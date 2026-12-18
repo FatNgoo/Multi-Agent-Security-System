@@ -28,11 +28,20 @@ class CitedOutput(BaseModel):
         return self
 
 
+class HypothesisProposal(BaseModel):
+    statement: str = Field(min_length=1, max_length=1000)
+    check: Literal["encoded_powershell", "remote_mshta", "certutil_download"]
+    evidence_ids: list[str] = Field(min_length=1, max_length=10)
+    benign_explanation: str = Field(min_length=1, max_length=1000)
+    next_evidence: str = Field(min_length=1, max_length=1000)
+
+
 class Assessment(CitedOutput):
     """LLM narrative stays a reviewable hypothesis with validated references."""
     text: str = Field(max_length=4000)
     evidence_ids: list[str] = Field(max_length=30)
     limitations: list[str] = Field(default_factory=list, max_length=10)
+    hypotheses: list[HypothesisProposal] = Field(default_factory=list, max_length=4)
 
 
 class ResponseStep(CitedOutput):

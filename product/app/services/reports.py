@@ -8,6 +8,15 @@ def markdown_report(result):
              f"UTC range: {result['scope']['start_time']} to {result['scope']['end_time']}",
              "", "## Coverage and limitations", "", str(result["coverage"])]
     lines += [f"- {warning}" for warning in result["warnings"]]
+    lines += ["", "## Publication and verification", "", str(result.get("publication", {})),
+              str(result.get("verification", {})),
+              "Rule and reference checks do not establish malicious intent or model accuracy."]
+    for proposal in result.get("hypotheses", []):
+        lines += ["", "### AI hypothesis (shadow evaluation)", "", proposal["statement"],
+                  f"Check: {proposal['status']}; does not affect alerts.",
+                  "Benign explanation: " + proposal["benign_explanation"],
+                  "Next evidence: " + proposal["next_evidence"],
+                  "Evidence: " + ", ".join(proposal["evidence_ids"])]
     plan = result.get("response_plan")
     if plan:
         lines += ["", "## Response recommendations — Biện pháp đề xuất tổng hợp", "",

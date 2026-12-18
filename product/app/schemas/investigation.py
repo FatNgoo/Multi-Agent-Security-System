@@ -101,3 +101,5 @@ class InvestigationResponse(BaseModel):
     timings: dict[str, Any]
     response_plan: dict[str, Any] | None = None
     knowledge: dict[str, Any] | None = None
+    hypotheses: list[dict[str, Any]] = Field(default_factory=list)
+    publication: dict[str, Any] = Field(default_factory=dict)

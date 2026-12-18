@@ -43,6 +43,11 @@ class SharedTools:
         self.coverage = {}
         self.tokens = {"prompt": 0, "completion": 0}
         self.llm_calls = 0
+        self.unreported_tokens = 0
+        self.ai_coverage = {}
+        self.persist = lambda state=None: None
+        self.deferred_ai = False
+        self.elapsed_before = 0
 
     def checkpoint(self):
         if self.check_cancel():
@@ -51,7 +56,12 @@ class SharedTools:
             raise BudgetExceeded("Investigation deadline reached")
 
     def remaining(self):
-        return settings.investigation_timeout_seconds - (time.monotonic() - self.started)
+        return settings.investigation_timeout_seconds - self.elapsed_before - (time.monotonic() - self.started)
+
+    def record_ai_coverage(self, role, evidence_ids):
+        self.ai_coverage[role] = {"seen_records": len(evidence_ids),
+                                  "scanned_records": self.coverage.get("scanned_records", 0),
+                                  "partial": len(evidence_ids) < self.coverage.get("scanned_records", 0)}
 
     def run(self, agent: str, tool: str, **arguments):
         self.checkpoint()
@@ -79,7 +89,13 @@ class SharedTools:
             source = arguments.get("source", "all")
             if source not in {"all", "sysmon", "zeek_conn", "zeek_dns", "zeek_http", "zeek_other", "windows_event", "web_access"}:
                 raise ValueError("Unsupported source filter")
-            return [event for event in self.events() if source == "all" or event["source"] == source]
+            rows = [event for event in self.events() if source == "all" or event["source"] == source]
+            if "offset" in arguments or "limit" in arguments:
+                offset, limit = arguments.get("offset", 0), arguments.get("limit", 25)
+                if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 25:
+                    raise ValueError("Invalid evidence page")
+                return rows[offset:offset + limit]
+            return rows
         if tool == "beacon_statistics":
             return self.beacons()
         if tool == "process_tree":
@@ -125,7 +141,6 @@ class SharedTools:
         self.checkpoint()
         with SessionLocal() as db:
             base = select(Event, event_source).join(Dataset).where(*self.conditions())
-            rows = []
             counts = dict(db.execute(select(event_source, func.count()).select_from(Event).join(Dataset)
                                      .where(*self.conditions()).group_by(event_source)).all())
             total = sum(counts.values())
@@ -135,21 +150,30 @@ class SharedTools:
                     *self.conditions(), or_(and_(event_source == "sysmon", Event.event_id == 3), event_source == "zeek_conn")
                 ).group_by(event_source)
                 network_windows = {src: {"first": iso(first), "last": iso(last)} for src, first, last in db.execute(windows)}
-            # Small sources return their unused share to the remaining sources.
-            remaining = settings.max_records
-            limits = {}
-            for index, source in enumerate(sorted(counts, key=lambda s: (counts[s], s))):
-                limit = min(counts[source], remaining // (len(counts) - index))
-                remaining -= limit
-                limits[source] = limit
-                rows.extend(db.execute(base.where(event_source == source)
-                            .order_by(Event.timestamp, Event.id).limit(limit)).all())
-            self.cache = sorted([serialize_event(e, source) for e, source in rows],
-                                key=lambda e: (e["timestamp"], e["evidence_id"]))
-        self.coverage = {"matching_records": total, "returned_records": len(self.cache),
-                         "truncated": total > len(self.cache), "record_limit": settings.max_records,
-                         "network_windows": network_windows, "sampling": "earliest records per source",
-                         "per_source_limit": max(limits.values(), default=0), "source_limits": limits}
+            # Keyset pages cover the entire immutable dataset scope, including tied timestamps.
+            # Keep the combined scope for cross-page process/flow and beacon analysis.
+            events, cursor, batches = [], None, 0
+            self.coverage = {"matching_records": total, "scanned_records": 0, "returned_records": 0,
+                             "truncated": bool(total), "scan_status": "scanning", "network_windows": network_windows,
+                             "sampling": "full scope, keyset batches", "batch_size": settings.record_batch_size,
+                             "source_counts": counts, "ai": self.ai_coverage}
+            while True:
+                self.checkpoint()
+                query = base
+                if cursor:
+                    query = query.where(or_(Event.timestamp > cursor[0],
+                                           and_(Event.timestamp == cursor[0], Event.id > cursor[1])))
+                rows = db.execute(query.order_by(Event.timestamp, Event.id).limit(settings.record_batch_size)).all()
+                if not rows:
+                    break
+                events.extend(serialize_event(event, source) for event, source in rows)
+                cursor = (rows[-1][0].timestamp, rows[-1][0].id)
+                batches += 1
+                self.coverage.update(scanned_records=len(events), returned_records=len(events), batches=batches)
+                db.expunge_all()
+            self.cache = events
+        self.coverage.update(truncated=total != len(self.cache),
+                             scan_status="complete" if total == len(self.cache) else "partial")
         return self.cache
 
     def beacons(self):

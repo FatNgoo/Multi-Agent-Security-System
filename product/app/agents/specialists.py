@@ -14,12 +14,13 @@ logger = logging.getLogger(__name__)
 TOOL_NAMES = ("query_events", "process_tree", "beacon_statistics", "attack_lookup")
 TOOL_DEFS = [{"type": "function", "function": {
     "name": name, "description": {
-        "query_events": "Read scoped events. Filter source with all, sysmon, zeek_conn, zeek_dns, zeek_http.",
+        "query_events": "Read scoped events. Use source and offset to inspect additional pages (limit <=25).",
         "process_tree": "Read scoped process GUID and parent GUID evidence.",
         "beacon_statistics": "Compute periodicity from scoped Zeek connections using Python.",
         "attack_lookup": "Retrieve versioned ATT&CK knowledge with source citations.",
     }[name], "parameters": {"type": "object", "properties": {
-        "source": {"type": "string"}, "query": {"type": "string"}}, "additionalProperties": False},
+        "source": {"type": "string"}, "query": {"type": "string"},
+        "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 25}}, "additionalProperties": False},
 }} for name in TOOL_NAMES]
 KNOWLEDGE_TOOL = {"type": "function", "function": {"name": "knowledge_search",
     "description": "Read reference knowledge for a generic technical question. Omit host, account and event values.",
@@ -119,6 +120,13 @@ def interpret(role, tools, mode, context=None):
             "Write the assessment and limitations in Vietnamese. "
             "Cite only evidence_ids received from tools. Your assessment is an analyst-review hypothesis.")},
     ]
+    if settings.ai_hypotheses_enabled:
+        messages[0]["content"] += (
+            " Optionally add hypotheses (max 4): each has statement, check, evidence_ids, benign_explanation, next_evidence. "
+            "Supported checks are encoded_powershell (PowerShell with -enc or -EncodedCommand), "
+            "remote_mshta (mshta with HTTP URL), certutil_download (certutil -urlcache with HTTP URL). "
+            "Use only displayed process-creation evidence. These proposals are checked by the backend and stay in shadow evaluation; "
+            "they do not establish maliciousness or raise alerts. Use [] if no supported proposal is relevant.")
     seen = set()
     try:
         events = tools.run(role, "query_events")
@@ -161,6 +169,8 @@ def interpret(role, tools, mode, context=None):
                     definitions = definitions + [KNOWLEDGE_TOOL]
                 options = ({"response_format": output_format(mode, Assessment)} if final else
                            {"tools": definitions, "tool_choice": "auto"})
+                if hasattr(tools, "record_ai_coverage"):
+                    tools.record_ai_coverage(role, seen)
                 result = completion(client, tools, role, mode,
                     model=getattr(settings, f"{mode}_model"), messages=messages, max_tokens=settings.max_output_tokens,
                     **options)
@@ -172,6 +182,10 @@ def interpret(role, tools, mode, context=None):
                         validate_refs(tools, role, parsed.knowledge_ref_ids)
                         if not parsed.evidence_ids or not set(parsed.evidence_ids) <= seen:
                             raise EvidenceReferenceError("Unknown or missing assessment evidence ID")
+                        if any(not set(proposal.evidence_ids) <= seen for proposal in parsed.hypotheses):
+                            raise EvidenceReferenceError("Hypothesis references evidence not received by the model")
+                        if not settings.ai_hypotheses_enabled:
+                            parsed.hypotheses = []
                     except (ValidationError, ProviderOutputError):
                         if (iteration == settings.max_agent_iterations - 1 or available_calls(tools, role) <= 0
                                 or sum(tools.tokens.values()) >= settings.max_llm_tokens):
@@ -195,7 +209,7 @@ def interpret(role, tools, mode, context=None):
                         messages.append({"role": "tool", "tool_call_id": call.id,
                                          "content": json.dumps({"KNOWLEDGE_CONTEXT": knowledge}, ensure_ascii=False)})
                         continue
-                    allowed = {"source"} if call.function.name == "query_events" else {"query"} if call.function.name == "attack_lookup" else set()
+                    allowed = {"source", "offset", "limit"} if call.function.name == "query_events" else {"query"} if call.function.name == "attack_lookup" else set()
                     arguments = {key: value for key, value in arguments.items() if key in allowed}
                     data = tools.run(role, call.function.name, **arguments)
                     payload = prompt_sample(data, 4500) if isinstance(data, list) else _compact(data)

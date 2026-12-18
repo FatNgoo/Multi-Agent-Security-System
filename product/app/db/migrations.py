@@ -12,7 +12,9 @@ def migrate(connection, metadata):
         "(version VARCHAR(32) PRIMARY KEY, applied_at VARCHAR(40) NOT NULL)"
     ))
     additions = {
-        "investigations": {"case_number": "INTEGER", "name": "VARCHAR(160)", "severity": "VARCHAR(20)"},
+        "investigations": {"case_number": "INTEGER", "name": "VARCHAR(160)", "severity": "VARCHAR(20)",
+                           "attempt_count": "INTEGER NOT NULL DEFAULT 0", "next_retry_at": "TIMESTAMP WITH TIME ZONE" if connection.dialect.name == "postgresql" else "TIMESTAMP",
+                           "checkpoint": "JSON"},
         "datasets": {"sha256": "VARCHAR(64)", "metadata_json": "JSON"},
         "events": {"log_source": "VARCHAR(20)", "normalized": "JSON", "source_ip": "VARCHAR(45)",
                    "dest_ip": "VARCHAR(45)", "process_guid": "VARCHAR(128)"},
@@ -46,6 +48,10 @@ def migrate(connection, metadata):
             connection.execute(update(jobs).where(jobs.c.id == identifier).values(
                 case_number=number, name=suggested_name(scope, filename), severity=result.get("risk", {}).get("severity")))
     connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_investigations_case_number ON investigations (case_number)"))
+    connection.execute(text("CREATE INDEX IF NOT EXISTS ix_investigations_queue ON investigations (status, next_retry_at, created_at)"))
+    if not connection.scalar(text("SELECT version FROM schema_migrations WHERE version='0003_resilient_jobs'")):
+        connection.execute(text("INSERT INTO schema_migrations (version, applied_at) VALUES (:version, :at)"),
+                           {"version": "0003_resilient_jobs", "at": iso(utcnow())})
     if not connection.scalar(text("SELECT version FROM schema_migrations WHERE version='0002_multisource'")):
         from app.ingestion.normalize import normalize_sysmon
         events, datasets = metadata.tables["events"], metadata.tables["datasets"]

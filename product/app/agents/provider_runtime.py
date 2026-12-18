@@ -49,7 +49,7 @@ def output_format(mode, schema):
 
 
 def token_allowance(tools, role):
-    remaining = settings.max_llm_tokens - sum(tools.tokens.values())
+    remaining = settings.max_llm_tokens - sum(tools.tokens.values()) - getattr(tools, "unreported_tokens", 0)
     if role != 'response' and getattr(tools, 'reserved_llm_calls', 0):
         remaining -= settings.max_llm_tokens // 3
     return remaining
@@ -76,10 +76,16 @@ def completion(client, budget, role, mode, **kwargs):
         if timeout <= 1:
             raise ProviderBudgetError('Không còn đủ thời gian để hoàn thành bước AI trong thời hạn của cuộc điều tra.')
         tools.llm_calls += 1
+        # A crash/timeout may lose the usage receipt. Keep reservations separate
+        # from measured usage, and persist them before sending the request.
+        reservation = estimated_input + kwargs.get('max_tokens', settings.max_output_tokens)
+        tools.unreported_tokens = getattr(tools, 'unreported_tokens', 0) + reservation
         options = {'reasoning_effort': settings.gemini_reasoning_effort} if mode == 'gemini' else {}
         try:
             if getattr(tools, "knowledge", None):
                 tools.knowledge.sent(role)
+            if hasattr(tools, "persist"):
+                tools.persist()
             result = client.chat.completions.create(**kwargs, **options, timeout=timeout)
         except (APIConnectionError, APIStatusError) as exc:
             status = getattr(exc, 'status_code', None)
@@ -97,12 +103,15 @@ def completion(client, budget, role, mode, **kwargs):
                 time.sleep(0.25)
             continue
         if result.usage:
+            tools.unreported_tokens -= reservation
             prompt = result.usage.prompt_tokens or 0
             output = result.usage.completion_tokens or 0
             # Some compatible providers report thinking tokens only in total_tokens.
             output = max(output, (getattr(result.usage, 'total_tokens', None) or prompt + output) - prompt)
             tools.tokens['prompt'] += prompt
             tools.tokens['completion'] += output
+        if hasattr(tools, "persist"):
+            tools.persist()
         tools.checkpoint()
         if not result.choices:
             raise ProviderOutputError('Provider returned no choices')

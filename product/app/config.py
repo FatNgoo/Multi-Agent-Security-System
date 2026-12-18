@@ -2,6 +2,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 from typing import Literal
 from pathlib import Path
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 
 class Settings(BaseSettings):
@@ -58,7 +60,62 @@ class Settings(BaseSettings):
     beacon_min_connections: int = Field(default=6, ge=4, le=100)
     beacon_max_cv: float = Field(default=0.15, ge=0, le=1)
     max_pending_jobs: int = Field(default=100, ge=1, le=1000)
+    record_batch_size: int = Field(default=1000, ge=10, le=10000)
+    max_job_attempts: int = Field(default=3, ge=1, le=10)
+    job_retry_delay_seconds: float = Field(default=2, ge=0, le=300)
+    ai_hypotheses_enabled: bool = True
     model_config = SettingsConfigDict(env_file=Path(__file__).resolve().parents[1] / ".env", extra="ignore")
 
 
-settings = Settings()
+_active_settings = ContextVar("investigation_settings", default=None)
+_default_settings = Settings()
+
+
+class SettingsProxy:
+    """Thread-local job configuration; credentials remain runtime-only."""
+    def __getattr__(self, name):
+        return getattr(_active_settings.get() or _default_settings, name)
+
+    def __setattr__(self, name, value):
+        if _active_settings.get() is not None:
+            raise TypeError("Job configuration is immutable")
+        setattr(_default_settings, name, value)
+
+
+for _field_name in Settings.model_fields:
+    setattr(SettingsProxy, _field_name, property(lambda self, key=_field_name: getattr(_active_settings.get() or _default_settings, key)))
+
+settings = SettingsProxy()
+RUNTIME_FIELDS = (
+    "max_records", "record_batch_size", "max_tool_calls", "max_agent_iterations",
+    "llm_timeout_seconds", "llm_max_retries", "gemini_reasoning_effort", "max_output_tokens",
+    "investigation_timeout_seconds", "max_llm_calls", "max_llm_tokens",
+    "beacon_min_connections", "beacon_max_cv", "alert_min_severity", "alert_min_confidence",
+    "gemini_model", "deepseek_model", "gemini_base_url", "deepseek_base_url", "ai_hypotheses_enabled",
+)
+WORKFLOW_VERSION = "investigation-2"
+
+
+def runtime_snapshot():
+    return {key: getattr(settings, key) for key in RUNTIME_FIELDS}
+
+
+@contextmanager
+def job_settings(snapshot):
+    version = snapshot.get("workflow_version")
+    if version is not None and version != WORKFLOW_VERSION:
+        raise ValueError(f"Unsupported investigation workflow version: {version}")
+    values = {key: snapshot[key] for key in RUNTIME_FIELDS if key in snapshot}
+    values.update({key: value for key, value in snapshot.get("runtime", {}).items() if key in RUNTIME_FIELDS})
+    if "deadline_seconds" in snapshot and "investigation_timeout_seconds" not in values:
+        values["investigation_timeout_seconds"] = snapshot["deadline_seconds"]
+    mode = snapshot.get("mode")
+    if mode in {"gemini", "deepseek"} and snapshot.get("model"):
+        values[f"{mode}_model"] = snapshot["model"]
+    config = _default_settings.model_copy(deep=True)
+    config = Settings.model_validate({**config.model_dump(), **values})
+    token = _active_settings.set(config)
+    try:
+        yield config
+    finally:
+        _active_settings.reset(token)

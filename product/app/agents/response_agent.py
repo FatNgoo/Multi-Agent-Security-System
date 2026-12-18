@@ -69,6 +69,8 @@ def propose_response(findings, relationships, risk, tools, mode):
     if len(json.dumps(context, ensure_ascii=False)) > 32000:
         return {**fallback, "status": "context_limit", "error": "Phạm vi quá lớn để tổng hợp AI trong giới hạn hiện tại."}
     received = {event["evidence_id"] for event in context["evidence"]}
+    if hasattr(tools, "record_ai_coverage"):
+        tools.record_ai_coverage("response", received)
     if not received:
         return {**fallback, "status": "insufficient_evidence",
                 "error_message": "Thiếu bản ghi có thể trích dẫn cho bước đề xuất."}

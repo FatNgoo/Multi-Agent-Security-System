@@ -14,3 +14,6 @@ class InvestigationState(TypedDict, total=False):
     detected_at: str | None
     process_tree: list
     response_plan: dict
+    verification: dict
+    hypotheses: list
+    resume: bool
